@@ -9,6 +9,7 @@ import {
   agyBrainTranscriptPath,
   agyCacheLastConversationsPath,
   buildHandoffPrompt,
+  clearPendingHandoff,
   consumePendingHandoff,
   extractBrainArtifactsSummary,
   extractTranscriptDigest,
@@ -347,6 +348,21 @@ test('isolates pending handoffs per wrapper PID, re-syncs before resume hops, an
     const tab1 = consumePendingHandoff({ baseDir, cwd: join(repoDir, 'nested', 'sub'), wrapperPid: 11111 });
     assert.equal(tab1?.conversationId, 'conv-tab-1');
     assert.equal(tab1?.toAlias, 'b');
+
+    // clearPendingHandoff removes only its own wrapper PID file without touching another tab!
+    writePendingHandoff(
+      { conversationId: 'conv-keep', cwd: repoDir, toAlias: 'b', wrapperPid: 33333, deferredSwitch: true },
+      { baseDir },
+    );
+    writePendingHandoff(
+      { conversationId: 'conv-cancel', cwd: repoDir, toAlias: 'c', wrapperPid: 44444, deferredSwitch: true },
+      { baseDir },
+    );
+    const cancelled = clearPendingHandoff({ baseDir, cwd: repoDir, wrapperPid: 44444 });
+    assert.equal(cancelled?.conversationId, 'conv-cancel');
+    assert.equal(cancelled?.deferredSwitch, true);
+    assert.equal(readPendingHandoff({ baseDir, cwd: repoDir, wrapperPid: 44444 }), null);
+    assert.equal(readPendingHandoff({ baseDir, cwd: repoDir, wrapperPid: 33333 })?.conversationId, 'conv-keep');
 
     // 2) Real AGY transcript.jsonl format (USER_INPUT with <USER_REQUEST>, PLANNER_RESPONSE, GENERIC, SYSTEM_MESSAGE).
     const convId = 'conv-real-agy';

@@ -2,6 +2,14 @@
 
 All notable changes to **agy-bar** are documented here.
 
+## [1.5.5] - 2026-12-03
+
+### Changed & Improved
+- **Zero Implicit Keychain Mutation, Deferred `/swap` Commit & Unsaved-Login Protection (`src/account-store.mjs`, `src/tui-hook.mjs`, `src/handoff.mjs`, `bin/agy-bar.mjs`, `skills/swap/SKILL.md`)**:
+  - Changed `syncActiveAccountBeforeLaunch` to be **strictly read-only on OS Keychain by default (`repairDrift = false`)**: launching `agy` only writes back refreshed tokens to the vault and keeps `state.json` synced with live Keychain logins (`followed-live-keychain`), never overwriting Keychain credentials (or re-injecting after `/logout`) behind your back.
+  - Updated managed `/swap` (inside `agy` shell hook / `agy-bar run`) to **defer OS Keychain mutation until `/exit`**: typing `/swap [target]` validates the vault credential and stages `pending-<pid>.json` (`deferredSwitch: true`) with zero side effects on other terminals until you actually exit and resume; added zero-token `/swap cancel` to abort anytime, `/swap --now` for explicit immediate Keychain writes, and `/swap --refresh` + staleness hints (`cached Xh ago`) when local quota snapshots are older than 30m or locally projected.
+  - Hardened `switchToAccount` to automatically preserve any valid unsaved external Keychain login into a new vault slot before switching so switching never destroys an untracked login, and aborted handoff relaunch cleanly if the deferred switch fails on `/exit`.
+
 ## [1.5.4] - 2026-12-03
 
 ### Fixed

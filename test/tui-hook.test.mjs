@@ -75,14 +75,25 @@ test('parseInlineHookCommand matches structured read-only commands and passes na
     target: 'next',
     family: null,
     noHandoff: false,
+    now: false,
+    refresh: false,
+    noProxy: false,
     plain: false,
     json: false,
   });
-  assert.deepEqual(parseInlineHookCommand('/swap alt1 --family claude --no-handoff'), {
+  assert.deepEqual(parseInlineHookCommand('/swap alt1 --family claude --no-handoff --now --refresh --no-proxy'), {
     kind: 'swap',
     target: 'alt1',
     family: 'claude',
     noHandoff: true,
+    now: true,
+    refresh: true,
+    noProxy: true,
+    plain: false,
+    json: false,
+  });
+  assert.deepEqual(parseInlineHookCommand('/swap cancel'), {
+    kind: 'swap-cancel',
     plain: false,
     json: false,
   });
@@ -432,15 +443,31 @@ test('handlePreInvocationPayload executes zero-token /swap and stages exact-sess
     );
     assert.equal(swapRes.terminationBehavior, 'terminate');
     const msg = swapRes.injectSteps[0].errorMessage.userMessage;
+    assert.ok(msg.includes('Staged switch:'));
     assert.ok(msg.includes('acctA -> acctB'));
     assert.ok(msg.includes('(0 tokens)'));
     assert.ok(msg.includes('/exit'));
+    assert.ok(msg.includes('/swap cancel'));
     assert.ok(msg.includes('Specific account:'));
+
+    // Managed wrapper `/swap` MUST NOT mutate OS Keychain until `/exit`!
+    const { readActiveAgyCredential } = await import('../src/keyring.mjs');
+    assert.equal(readActiveAgyCredential({ home: fakeHome, keyring: memKeyring }).raw, rawA);
 
     const pending = readPendingHandoff({ baseDir, cwd: '/tmp/my-repo' });
     assert.equal(pending?.conversationId, 'conv-exact-999');
     assert.equal(pending?.fromAlias, 'acctA');
     assert.equal(pending?.toAlias, 'acctB');
+    assert.equal(pending?.deferredSwitch, true);
+
+    // `/swap cancel` aborts the staged switch with 0 tokens while Keychain stays untouched!
+    const cancelRes = await handlePreInvocationPayload(
+      { invocationNum: 0, lastUserInput: '/swap cancel --plain', cwd: '/tmp/my-repo' },
+      { home: fakeHome, env: { AGY_BAR_PROXY_WRAPPER: '1' }, keyring: memKeyring },
+    );
+    assert.ok(cancelRes.injectSteps[0].errorMessage.userMessage.includes('Cancelled staged switch -> acctB'));
+    assert.equal(readPendingHandoff({ baseDir, cwd: '/tmp/my-repo' }), null);
+    assert.equal(readActiveAgyCredential({ home: fakeHome, keyring: memKeyring }).raw, rawA);
 
     // Ambiguous prefix lists matching accounts with numbers; numeric index "#1" / "1" switches directly!
     const ambRes = await handlePreInvocationPayload(
@@ -532,12 +559,30 @@ test('handlePreInvocationPayload executes zero-token /swap and stages exact-sess
       { home: fakeHome, env: { AGY_BAR_PROXY_WRAPPER: '1', AGY_BAR_WRAPPER_PID: '42424' }, keyring: memKeyring },
     );
     const tabOneMsg = tabOneSwap.injectSteps[0].errorMessage.userMessage;
-    assert.ok(tabOneMsg.includes('-> acctB') || tabOneMsg.includes('Switched account: acctB'));
+    assert.ok(tabOneMsg.includes('Staged switch:'));
+    assert.ok(tabOneMsg.includes('-> acctB') || tabOneMsg.includes('Staged switch: acctB'));
     const pidPending = readPendingHandoff({ baseDir, cwd: '/tmp/other-dir', wrapperPid: 42424 });
     assert.equal(pidPending?.conversationId, 'conv-tab-one');
     assert.equal(pidPending?.toAlias, 'acctB');
+    assert.equal(pidPending?.deferredSwitch, true);
     // Unrelated wrapper PID in the exact same repo must NOT see Tab 1's pending handoff.
     assert.equal(readPendingHandoff({ baseDir, cwd: '/tmp/tab-one-repo', wrapperPid: 99999 }), null);
+
+    // `/swap --now` inside managed wrapper commits immediately when explicitly requested!
+    const nowRes = await handlePreInvocationPayload(
+      { invocationNum: 0, lastUserInput: '/swap acctA --now --plain', cwd: '/tmp/tab-one-repo' },
+      { home: fakeHome, env: { AGY_BAR_PROXY_WRAPPER: '1', AGY_BAR_WRAPPER_PID: '42424' }, keyring: memKeyring },
+    );
+    assert.ok(nowRes.injectSteps[0].errorMessage.userMessage.includes('Switched account:'));
+    assert.equal(readActiveAgyCredential({ home: fakeHome, keyring: memKeyring }).raw, rawA);
+
+    // `/swap --refresh` refreshes live quotas via httpFn before picking and surfaces freshness cleanly.
+    const swapRefreshRes = await handlePreInvocationPayload(
+      { invocationNum: 0, lastUserInput: '/swap --refresh --no-proxy --plain', cwd: '/tmp/tab-one-repo' },
+      { home: fakeHome, env: { AGY_BAR_PROXY_WRAPPER: '1', AGY_BAR_WRAPPER_PID: '55555' }, keyring: memKeyring, httpFn: mockHttp },
+    );
+    assert.ok(swapRefreshRes.injectSteps[0].errorMessage.userMessage.includes('Staged switch:'));
+    assert.ok(swapRefreshRes.injectSteps[0].errorMessage.userMessage.includes('77%'));
   } finally {
     rmSync(fakeHome, { recursive: true, force: true });
   }

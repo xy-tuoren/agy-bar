@@ -34,7 +34,12 @@ import {
   syncActiveAccountBeforeLaunch,
   updateAccountRefreshMetadata,
 } from '../src/account-store.mjs';
-import { createMemoryKeyring, readActiveAgyCredential, writeActiveAgyCredential } from '../src/keyring.mjs';
+import {
+  clearActiveAgyCredential,
+  createMemoryKeyring,
+  readActiveAgyCredential,
+  writeActiveAgyCredential,
+} from '../src/keyring.mjs';
 import { hashAccountIdentifier, readAllAccountQuotas, syncSharedQuota } from '../src/quota-sync.mjs';
 
 function makeFakeJwt(claims) {
@@ -167,46 +172,72 @@ test('multi-terminal drift guard repairs background refresh overwrite without cl
     writeActiveAgyCredential(tokB1, { home, keyring });
     saveCurrentAccount({ alias: 'alt1', baseDir, home, keyring, now: 2000 });
 
-    // Background old agy terminal running Account A refreshes and overwrites active credential with tokA2!
+    // 2a) By default (repairDrift: false), syncActiveAccountBeforeLaunch NEVER implicitly overwrites OS Keychain!
+    //     It preserves tokA2 back into work's vault and follows live Keychain in state.json.
     writeActiveAgyCredential(tokA2, { home, keyring });
+    const followed = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 2500 });
+    assert.equal(followed.synced, false);
+    assert.equal(followed.adoptedExternal, true);
+    assert.equal(followed.reason, 'followed-live-keychain');
+    assert.equal(followed.alias, 'work');
+    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokA2);
 
-    const repaired = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 3000 });
+    // 2b) Default mode also never re-injects credentials when OS Keychain is empty (e.g. after `/logout`).
+    clearActiveAgyCredential({ home, keyring });
+    const emptyRes = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 2700 });
+    assert.equal(emptyRes.synced, false);
+    assert.equal(emptyRes.reason, 'empty-active');
+    assert.equal(readActiveAgyCredential({ home, keyring }), null);
+
+    // 2c) Explicit opt-in (`repairDrift: true`) still repairs genuine background refresh drift while saving tokA2!
+    switchToAccount('alt1', { baseDir, home, keyring, now: 2800 });
+    const tokA2b = makeFakeToken({ email: 'a@example.com', sub: 'sub-a', access: 'a2b-bg-refresh', refresh: 'ref-a' });
+    writeActiveAgyCredential(tokA2b, { home, keyring });
+    const repaired = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 3000, repairDrift: true });
     assert.equal(repaired.synced, true);
     assert.equal(repaired.repairedFrom, 'work');
     assert.equal(repaired.alias, 'alt1');
     // Active credential is restored back to alt1 (tokB1)...
     assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokB1);
-    // ...AND Account A's refreshed tokA2 was safely preserved in vault!
+    // ...AND Account A's refreshed tokA2b was safely preserved in vault!
     switchToAccount('work', { baseDir, home, keyring, now: 4000 });
-    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokA2);
+    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokA2b);
 
-    // 3) If user logs into a brand-new untracked account manually, drift guard must NOT clobber it!
+    // 3) If user logs into a brand-new untracked account manually, launch sync must NOT clobber it!
     writeActiveAgyCredential(tokUnknown, { home, keyring });
     const untouched = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 5000 });
     assert.equal(untouched.synced, false);
     assert.equal(untouched.reason, 'untracked-login');
     assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokUnknown);
 
-    // 4) External `/login` into an existing saved account (new refresh_token) must be ADOPTED, never reverted!
+    // 3b) Switching away from an unsaved external login auto-preserves it into the vault (zero credential loss)!
+    const swPreserve = switchToAccount('alt1', { baseDir, home, keyring, now: 5200 });
+    assert.equal(swPreserve.preservedUnsavedAlias, 'new');
+    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokB1);
+    // The preserved external login can be switched back to anytime!
+    switchToAccount('new', { baseDir, home, keyring, now: 5300 });
+    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokUnknown);
+
+    // 4) External `/login` into an existing saved account (new refresh_token) is ADOPTED even with repairDrift: true!
     switchToAccount('alt1', { baseDir, home, keyring, now: 5500 });
     const tokAFreshLogin = makeFakeToken({ email: 'a@example.com', sub: 'sub-a', access: 'a3-fresh', refresh: 'ref-a-brand-new' });
     writeActiveAgyCredential(tokAFreshLogin, { home, keyring });
-    const adoptedLogin = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 6000 });
+    const adoptedLogin = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 6000, repairDrift: true });
     assert.equal(adoptedLogin.synced, false);
     assert.equal(adoptedLogin.adoptedExternal, true);
     assert.equal(adoptedLogin.alias, 'work');
     assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokAFreshLogin);
 
-    // 5) External switcher (e.g. Cockpit Tools) writing an unchanged stored token for another saved slot is ADOPTED, never reverted!
+    // 5) External switcher (e.g. Cockpit Tools) writing an unchanged stored token is ADOPTED even with repairDrift: true!
     writeActiveAgyCredential(tokB1, { home, keyring });
-    const adoptedCockpit = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 6500 });
+    const adoptedCockpit = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 6500, repairDrift: true });
     assert.equal(adoptedCockpit.synced, false);
     assert.equal(adoptedCockpit.adoptedExternal, true);
     assert.equal(adoptedCockpit.alias, 'alt1');
     assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokB1);
 
-    // 6) With session telemetry present: refreshed token for an account with NO live session is adopted as external switch,
-    //    whereas a refreshed token for an account WITH a live running session IS repaired as genuine background drift!
+    // 6) With session telemetry present + opt-in repairDrift: refreshed token with NO live session is adopted,
+    //    whereas a refreshed token WITH a live running session IS repaired!
     const sessionsDirPath = join(baseDir, 'sessions');
     mkdirSync(sessionsDirPath, { recursive: true });
     writeFileSync(
@@ -216,12 +247,12 @@ test('multi-terminal drift guard repairs background refresh overwrite without cl
     );
     const tokAFresh2 = makeFakeToken({ email: 'a@example.com', sub: 'sub-a', access: 'a4-ext-refresh', refresh: 'ref-a-brand-new' });
     writeActiveAgyCredential(tokAFresh2, { home, keyring });
-    const adoptedNoLive = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 7500 });
+    const adoptedNoLive = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 7500, repairDrift: true });
     assert.equal(adoptedNoLive.synced, false);
     assert.equal(adoptedNoLive.adoptedExternal, true);
     assert.equal(adoptedNoLive.alias, 'work');
 
-    // Now switch to alt1, mark work as having a LIVE running session (process.pid), and simulate background refresh by work.
+    // Now switch to alt1, mark work as having a LIVE running session (process.pid), and verify opt-in repairDrift.
     switchToAccount('alt1', { baseDir, home, keyring, now: 8000 });
     const workRow = listAccountsWithQuota({ baseDir, now: 8000 }).find((r) => r.alias === 'work');
     writeFileSync(
@@ -231,7 +262,7 @@ test('multi-terminal drift guard repairs background refresh overwrite without cl
     );
     const tokABgRefresh = makeFakeToken({ email: 'a@example.com', sub: 'sub-a', access: 'a5-bg', refresh: 'ref-a-brand-new' });
     writeActiveAgyCredential(tokABgRefresh, { home, keyring });
-    const repairedLive = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 8200 });
+    const repairedLive = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 8200, repairDrift: true });
     assert.equal(repairedLive.synced, true);
     assert.equal(repairedLive.repairedFrom, 'work');
     assert.equal(repairedLive.alias, 'alt1');
@@ -239,10 +270,11 @@ test('multi-terminal drift guard repairs background refresh overwrite without cl
 
     // 7) Read-only quota refresh (`updateAccountRefreshMetadata`) must NEVER clobber a different active Keychain login!
     const altRow = listAccountsWithQuota({ baseDir, now: 8200 }).find((r) => r.alias === 'alt1');
-    writeActiveAgyCredential(tokUnknown, { home, keyring });
+    const tokOtherUnsaved = makeFakeToken({ email: 'other@example.com', sub: 'sub-other', access: 'o1', refresh: 'ref-o' });
+    writeActiveAgyCredential(tokOtherUnsaved, { home, keyring });
     const tokBRefreshed = makeFakeToken({ email: 'b@example.com', sub: 'sub-b', access: 'b2-quota-refresh', refresh: 'ref-b' });
     updateAccountRefreshMetadata(altRow.id, { rawSecret: tokBRefreshed, baseDir, home, keyring, now: 8500 });
-    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokUnknown);
+    assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokOtherUnsaved);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

@@ -1560,26 +1560,40 @@ async function runManagedAgy(rawArgs, { handoffSavedPath = null, disablePreLaunc
     const pending = consumePendingHandoff({ cwd: process.cwd(), wrapperPid: process.pid });
     if (!pending?.toAlias) return null;
     if (pending.toId) visitedAccountIds.add(pending.toId);
-    // Guarantee the exact target account requested by THIS tab's `/swap` is active in Keychain right before
-    // relaunching, even if another tab switched or refreshed credentials in the meantime.
+    // Commit the staged account switch right as the outgoing agy process exits and before the
+    // resumed session spawns (when deferredSwitch is true, OS Keychain stayed untouched until now).
+    let swRes = null;
     try {
-      switchToAccount(pending.toAlias);
-    } catch {
-      // Fall back to syncAccount drift guard if switchToAccount cannot run.
+      swRes = switchToAccount(pending.toAlias);
+      if (swRes.preservedUnsavedAlias) {
+        process.stderr.write(
+          `agy-bar: preserved unsaved external login as "${swRes.preservedUnsavedAlias}" before switching -> "${swRes.account.alias}"\n`,
+        );
+      }
+      if (swRes.keyringWarning) {
+        process.stderr.write(
+          `agy-bar: warning: OS keyring unavailable (${swRes.keyringWarning}); wrote fallback token file only.\n`,
+        );
+      }
+    } catch (err) {
+      process.stderr.write(
+        `agy-bar: failed to switch to "${pending.toAlias}": ${err?.message || 'unknown error'} — aborting handoff resume.\n`,
+      );
+      return null;
     }
     const handoff = prepareHandoff({
       cwd: process.cwd(),
       conversationId: pending.conversationId || null,
-      fromAlias: pending.fromAlias || null,
-      targetAlias: pending.toAlias,
+      fromAlias: swRes?.fromAlias || pending.fromAlias || null,
+      targetAlias: swRes?.account?.alias || pending.toAlias,
     });
     return {
       resume: true,
       explicit: true,
       prompt: handoff.prompt,
       savedPath: handoff.savedPath,
-      fromAlias: pending.fromAlias || null,
-      toAlias: pending.toAlias,
+      fromAlias: swRes?.fromAlias || pending.fromAlias || null,
+      toAlias: swRes?.account?.alias || pending.toAlias,
       family: pending.family || 'auto',
     };
   };
@@ -1732,7 +1746,11 @@ async function handleSwitchCommand(args) {
   }
 
   const res = switchToAccount(targetAlias);
-  const writebackNote = res.wroteBackOutgoing && res.fromAlias ? ` (saved refreshed token for "${res.fromAlias}")` : '';
+  const writebackNote = res.preservedUnsavedAlias
+    ? ` (preserved unsaved login as "${res.preservedUnsavedAlias}")`
+    : res.wroteBackOutgoing && res.fromAlias
+      ? ` (saved refreshed token for "${res.fromAlias}")`
+      : '';
   const limitedNote = pickedInfo?.allLimited
     ? ' [all accounts currently LIMITED — picked earliest reset]'
     : '';

@@ -155,6 +155,7 @@ export function parseAgyTokenPayload(raw) {
     subHash: sha256Short(rawSub),
     emailHash: rawEmail ? hashAccountIdentifier(rawEmail) : null,
     maskedEmail: rawEmail ? maskEmail(rawEmail) : null,
+    rawEmail,
     expiry: rawExpiry,
     expiryMs,
   };
@@ -999,12 +1000,35 @@ export function switchToAccount(
 
       // Preserve any hourly access_token refresh on the outgoing account before swapping
       // (skip when explicitly re-activating the exact same slot from vault).
+      // If the active OS Keychain holds a valid unsaved external login (not in vault yet),
+      // auto-preserve it into a new vault slot so switching never destroys an unsaved login.
       const writeback = writebackOutgoingSlot(index, state, outgoing?.raw || null, {
         baseDir,
         keyring,
         now,
         excludeSlotId: targetSlot.id,
       });
+      let preservedUnsavedAlias = null;
+      if (!writeback.slot && outgoing?.raw) {
+        try {
+          const outInfo = parseAgyTokenPayload(outgoing.raw);
+          if (!matchSlotForToken(index.accounts, outInfo)) {
+            const newId = createSlotId();
+            const autoAlias = generateDefaultAlias(index.accounts, outInfo.rawEmail);
+            const actualStorage = writeVaultSecret(newId, outInfo.raw, { storage: 'auto', baseDir, keyring });
+            const preserved = upsertSlotRecord(index, {
+              existing: { id: newId },
+              alias: autoAlias,
+              tokenInfo: outInfo,
+              storageBackend: actualStorage,
+              now,
+            });
+            preservedUnsavedAlias = preserved.alias;
+          }
+        } catch {
+          // Unparseable outgoing credential cannot be preserved; proceed safely.
+        }
+      }
 
       let writeRes;
       try {
@@ -1041,8 +1065,9 @@ export function switchToAccount(
 
       return {
         switched: true,
-        fromAlias: writeback.slot?.alias || null,
+        fromAlias: writeback.slot?.alias || preservedUnsavedAlias || null,
         wroteBackOutgoing: writeback.wroteBack,
+        preservedUnsavedAlias,
         wroteKeyring: Boolean(writeRes?.wroteKeyring),
         keyringWarning: writeRes?.keyringWarning || null,
         account: index.accounts[targetIdx] || targetSlot,
@@ -1057,6 +1082,7 @@ export function syncActiveAccountBeforeLaunch({
   home = homedir(),
   keyring = createKeyringBackend(),
   now = Date.now(),
+  repairDrift = false,
 } = {}) {
   // Fast zero-touch path for users who have never configured multi-account.
   const state = readActiveAccountState({ baseDir });
@@ -1084,6 +1110,10 @@ export function syncActiveAccountBeforeLaunch({
       }
 
       if (!current?.raw) {
+        if (!repairDrift) {
+          // Never implicitly re-inject credentials if the user logged out or cleared Keychain.
+          return { active: true, synced: false, reason: 'empty-active', alias: desired.alias };
+        }
         const desiredSecret = readVaultSecret(desired, { baseDir, keyring });
         if (!desiredSecret) {
           return { active: true, synced: false, reason: 'missing-secret', alias: desired.alias };
@@ -1106,7 +1136,7 @@ export function syncActiveAccountBeforeLaunch({
       }
 
       if (matched.id === desired.id) {
-        // Same account: silently save refreshed access_token if hourly refresh occurred.
+        // Same account: silently save refreshed access_token if hourly refresh occurred (never touches Keychain).
         const wb = writebackOutgoingSlot(index, freshState, current.raw, { baseDir, keyring, now });
         if (wb.wroteBack) {
           writeAccountIndex(index, { baseDir });
@@ -1114,13 +1144,9 @@ export function syncActiveAccountBeforeLaunch({
         return { active: true, synced: false, refreshedWriteback: wb.wroteBack, alias: desired.alias };
       }
 
-      // Distinguish genuine background hourly token refresh by another running `agy` terminal
-      // from an intentional external login/switch (e.g., `agy /login`, Cockpit Tools, or Antigravity Desktop):
-      //   - A fresh `/login` mints a new refresh_token (refreshTokenChanged === true).
-      //   - An external switcher writing a stored token keeps the same access_token (accessTokenChanged === false).
-      //   - Even if an external switcher refreshed access_token, no live `agy` session is running `matched`.
-      // Only treat it as drift when the SAME refresh_token produced a NEW access_token AND (when session telemetry
-      // exists) a live `agy` session is actually running `matched`. Otherwise adopt the user's current Keychain login!
+      // By default (repairDrift === false), NEVER implicitly overwrite OS Keychain on `agy` launch.
+      // Simply write back any refreshed token for `matched` and follow the live Keychain in state.json
+      // so the user has a strict guarantee: Keychain only changes on explicit switch / `/swap` + `/exit`.
       const sameRefreshToken = Boolean(
         currentInfo.refreshTokenHash &&
           matched.refreshTokenHash &&
@@ -1129,12 +1155,15 @@ export function syncActiveAccountBeforeLaunch({
       const accessTokenChanged = Boolean(
         currentInfo.accessTokenHash && currentInfo.accessTokenHash !== matched.accessTokenHash,
       );
-      const sessionProbe = hasLiveSessionForAccount(matched.id, { baseDir, now });
-      const looksLikeBackgroundRefreshDrift =
-        sameRefreshToken && accessTokenChanged && (!sessionProbe.hasTelemetry || sessionProbe.isLive);
+      const sessionProbe = repairDrift ? hasLiveSessionForAccount(matched.id, { baseDir, now }) : { hasTelemetry: false, isLive: false };
+      const shouldRepairDrift =
+        Boolean(repairDrift) &&
+        sameRefreshToken &&
+        accessTokenChanged &&
+        (!sessionProbe.hasTelemetry || sessionProbe.isLive);
 
-      if (!looksLikeBackgroundRefreshDrift) {
-        // Respect intentional external login / switch: preserve any fresh token into `matched` and follow it in state.json.
+      if (!shouldRepairDrift) {
+        // Follow live Keychain: preserve any fresh token into `matched` and update state.json (zero Keychain writes).
         const wb = writebackOutgoingSlot(index, { activeAccountId: matched.id }, current.raw, { baseDir, keyring, now });
         const matchedIdx = index.accounts.findIndex((a) => a.id === matched.id);
         const adoptedSlot = (matchedIdx >= 0 ? index.accounts[matchedIdx] : null) || wb.slot || matched;
@@ -1155,16 +1184,14 @@ export function syncActiveAccountBeforeLaunch({
           active: true,
           synced: false,
           adoptedExternal: true,
-          reason: 'external-switch-adopted',
+          reason: 'followed-live-keychain',
           previousAlias: desired.alias,
           alias: adoptedSlot.alias,
         };
       }
 
-      // Drift detected: an older running terminal refreshed `matched` and overwrote active credentials!
-      // 1) Save the refreshed token back to `matched` so zero refresh state is lost.
+      // Explicit opt-in drift repair: an older running terminal refreshed `matched` and overwrote active credentials.
       writebackOutgoingSlot(index, { activeAccountId: matched.id }, current.raw, { baseDir, keyring, now });
-      // 2) Restore `desired` into active credentials.
       const desiredSecret = readVaultSecret(desired, { baseDir, keyring });
       if (!desiredSecret) {
         writeAccountIndex(index, { baseDir });

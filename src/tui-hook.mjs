@@ -416,6 +416,9 @@ function parseSwapArgs(args) {
   let sawTarget = false;
   let family = null;
   let noHandoff = false;
+  let now = false;
+  let refresh = false;
+  let noProxy = false;
   let plain = false;
   let json = false;
 
@@ -425,12 +428,23 @@ function parseSwapArgs(args) {
     if (lower === '--plain') plain = true;
     else if (lower === '--json') json = true;
     else if (lower === '--no-handoff') noHandoff = true;
+    else if (lower === '--now' || lower === '--immediate') now = true;
+    else if (lower === '--refresh' || lower === '-r') refresh = true;
+    else if (lower === '--no-proxy') noProxy = true;
     else if (lower === '--family') {
       const val = args[++i];
       if (!val || !VALID_FAMILIES.has(val.toLowerCase())) return null;
       family = val.toLowerCase();
     } else if (tok.startsWith('-')) {
       return null;
+    } else if (!sawTarget && (lower === 'cancel' || lower === 'abort' || lower === 'clear')) {
+      const opts = parseReadOnlyFlags(args.slice(i + 1));
+      if (!opts) return null;
+      return {
+        kind: 'swap-cancel',
+        plain: plain || opts.plain,
+        json: json || opts.json,
+      };
     } else if (!sawTarget && (lower === 'ls' || lower === 'list' || lower === 'status' || tok === '?')) {
       const opts = parseReadOnlyFlags(args.slice(i + 1));
       if (!opts) return null;
@@ -458,6 +472,9 @@ function parseSwapArgs(args) {
     target,
     family,
     noHandoff,
+    now,
+    refresh,
+    noProxy,
     plain,
     json,
   };
@@ -759,7 +776,68 @@ async function renderDoctorCommand(cmd, { home, platform, env }) {
   return { text: lines.join('\n'), color };
 }
 
-async function renderSwapCommand(cmd, { payload, home, env, keyring = undefined }) {
+async function renderSwapCancelCommand(cmd, { payload, home, env }) {
+  const [configMod, handoffMod] = await Promise.all([
+    import('./config.mjs'),
+    import('./handoff.mjs'),
+  ]);
+  const baseDir = configMod.configDir(home);
+  const cfg = configMod.loadConfig(configMod.configPath(home));
+  const color = shouldUseColor(cmd.plain, cfg, env);
+  const handoffCwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : null) || process.cwd();
+  const cleared = handoffMod.clearPendingHandoff({
+    baseDir,
+    cwd: handoffCwd,
+    wrapperPid: env?.AGY_BAR_WRAPPER_PID || null,
+  });
+
+  if (cmd.json) {
+    return {
+      text: JSON.stringify(
+        {
+          cancelled: Boolean(cleared),
+          toAlias: cleared?.toAlias || null,
+          deferredSwitch: Boolean(cleared?.deferredSwitch),
+        },
+        null,
+        2,
+      ),
+      color: false,
+    };
+  }
+
+  if (!cleared) {
+    return {
+      text: 'No staged /swap handoff pending for this session (0 tokens).',
+      color,
+    };
+  }
+  const suffix = cleared.deferredSwitch ? ' (Keychain was never modified · 0 tokens)' : ' (0 tokens)';
+  return {
+    text: color
+      ? `\x1b[32m✓\x1b[0m \x1b[1mCancelled staged switch -> ${cleared.toAlias || 'target'}\x1b[22m\x1b[2m${suffix}\x1b[22m`
+      : `✓ Cancelled staged switch -> ${cleared.toAlias || 'target'}${suffix}`,
+    color,
+  };
+}
+
+function formatCacheFreshnessHint(row, now = Date.now()) {
+  if (!row) return '';
+  const observed = Math.max(Number(row.gemini?.observedAt || 0), Number(row.claude?.observedAt || 0), Number(row.quotaUpdatedAt || 0));
+  const anyProjected = Boolean(row.gemini?.resetDue || row.claude?.resetDue);
+  const ageMs = observed > 0 ? Math.max(0, now - observed) : null;
+  const STALE_MS = 30 * 60 * 1000;
+  if (ageMs === null && !anyProjected) return 'quota unverified · run /swap refresh';
+  if (ageMs !== null && ageMs > STALE_MS) {
+    const ageText =
+      ageMs < 3_600_000 ? `${Math.floor(ageMs / 60_000)}m ago` : ageMs < 86_400_000 ? `${Math.floor(ageMs / 3_600_000)}h ago` : `${Math.floor(ageMs / 86_400_000)}d ago`;
+    return `cached ${ageText}${anyProjected ? ', reset projected' : ''} · /swap refresh to verify`;
+  }
+  if (anyProjected) return 'reset locally projected · /swap refresh to verify';
+  return '';
+}
+
+async function renderSwapCommand(cmd, { payload, home, env, keyring = undefined, httpFn = undefined }) {
   const [configMod, storeMod, quotaMod, handoffMod, telemetryMod] = await Promise.all([
     import('./config.mjs'),
     import('./account-store.mjs'),
@@ -770,7 +848,26 @@ async function renderSwapCommand(cmd, { payload, home, env, keyring = undefined 
   const baseDir = configMod.configDir(home);
   const cfg = configMod.loadConfig(configMod.configPath(home));
   const color = shouldUseColor(cmd.plain, cfg, env);
-  const rows = quotaMod.listAccountsWithQuota({ baseDir });
+
+  if (cmd.refresh) {
+    try {
+      const refreshMod = await import('./account-refresh.mjs');
+      await refreshMod.refreshAccountQuotas({
+        baseDir,
+        home,
+        ...(keyring ? { keyring } : {}),
+        ...(httpFn ? { httpFn } : {}),
+        proxyConfig: cfg.proxy,
+        noProxy: Boolean(cmd.noProxy),
+        timeoutMs: 12_000,
+      });
+    } catch {
+      // Non-fatal: fall back to existing local cache if live refresh fails.
+    }
+  }
+
+  const now = Date.now();
+  const rows = quotaMod.listAccountsWithQuota({ baseDir, now });
 
   if (rows.length === 0) {
     return {
@@ -787,6 +884,7 @@ async function renderSwapCommand(cmd, { payload, home, env, keyring = undefined 
   const sessionAccountId =
     sessionState?.accountId && rows.some((r) => r.id === sessionState.accountId) ? sessionState.accountId : null;
   const currentAccountId = sessionAccountId || state?.activeAccountId || null;
+  const currentRow = currentAccountId ? rows.find((r) => r.id === currentAccountId) || null : null;
 
   let targetAlias = cmd.target;
   let pickedInfo = null;
@@ -830,49 +928,96 @@ async function renderSwapCommand(cmd, { payload, home, env, keyring = undefined 
     targetAlias = resolved.account.alias;
   }
 
-  let switchRes;
-  try {
-    switchRes = storeMod.switchToAccount(targetAlias, {
+  const viaWrapper = Boolean(env?.AGY_BAR_PROXY_WRAPPER === '1');
+  const shouldDeferKeychain = viaWrapper && !cmd.noHandoff && !cmd.now;
+  const handoffCwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : null) || process.cwd();
+
+  let targetAccount = rows.find((r) => r.alias.toLowerCase() === String(targetAlias).toLowerCase()) || null;
+  let fromAlias = currentRow?.alias || null;
+  let switchRes = null;
+  let pendingStaged = false;
+
+  if (shouldDeferKeychain && targetAccount) {
+    // Managed wrapper mode: validate vault credential up front, stage pending-<pid>.json, and
+    // defer the actual OS Keychain switch until the user explicitly runs `/exit`!
+    // This guarantees zero side-effects on other terminals if the user keeps working or runs `/swap cancel`.
+    const secret = storeMod.readAccountSecretById(targetAccount.id, {
       baseDir,
-      home,
       ...(keyring ? { keyring } : {}),
     });
-  } catch (err) {
-    return { text: `Switch failed: ${err?.message || 'unknown error'}`, color };
-  }
-
-  const refreshedRows = quotaMod.listAccountsWithQuota({ baseDir });
-  const targetRow = refreshedRows.find((r) => r.id === switchRes.account.id) || null;
-  const handoffCwd = payload?.cwd || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : null) || process.cwd();
-  let pendingStaged = false;
-  if (!cmd.noHandoff) {
+    if (!secret) {
+      return {
+        text: `Switch failed: Stored credential for "${targetAccount.alias}" is missing from ${targetAccount.storageBackend || 'vault'} storage. Re-capture it with "agy-bar account add ${targetAccount.alias}".`,
+        color,
+      };
+    }
+    try {
+      storeMod.parseAgyTokenPayload(secret);
+    } catch (err) {
+      return { text: `Switch failed: ${err?.message || 'invalid stored credential'}`, color };
+    }
     handoffMod.writePendingHandoff(
       {
         conversationId: payload?.conversationId || null,
         cwd: handoffCwd,
-        fromAlias: switchRes.fromAlias || null,
-        toAlias: switchRes.account.alias,
-        toId: switchRes.account.id,
+        fromAlias,
+        toAlias: targetAccount.alias,
+        toId: targetAccount.id,
         family: effectiveFamily,
         wrapperPid: env?.AGY_BAR_WRAPPER_PID || null,
+        deferredSwitch: true,
       },
       { baseDir },
     );
     pendingStaged = true;
+  } else {
+    try {
+      switchRes = storeMod.switchToAccount(targetAlias, {
+        baseDir,
+        home,
+        ...(keyring ? { keyring } : {}),
+      });
+    } catch (err) {
+      return { text: `Switch failed: ${err?.message || 'unknown error'}`, color };
+    }
+    targetAccount = switchRes.account;
+    fromAlias = switchRes.fromAlias || fromAlias;
+    if (!cmd.noHandoff) {
+      handoffMod.writePendingHandoff(
+        {
+          conversationId: payload?.conversationId || null,
+          cwd: handoffCwd,
+          fromAlias,
+          toAlias: switchRes.account.alias,
+          toId: switchRes.account.id,
+          family: effectiveFamily,
+          wrapperPid: env?.AGY_BAR_WRAPPER_PID || null,
+          deferredSwitch: false,
+        },
+        { baseDir },
+      );
+      pendingStaged = true;
+    }
   }
+
+  const refreshedRows = quotaMod.listAccountsWithQuota({ baseDir, now });
+  const targetRow = refreshedRows.find((r) => r.id === targetAccount.id) || null;
 
   if (cmd.json) {
     return {
       text: JSON.stringify(
         {
-          switched: true,
-          fromAlias: switchRes.fromAlias || null,
-          toAlias: switchRes.account.alias,
-          tier: switchRes.account.tier || null,
+          switched: !shouldDeferKeychain,
+          staged: shouldDeferKeychain,
+          deferredSwitch: shouldDeferKeychain,
+          fromAlias,
+          toAlias: targetAccount.alias,
+          tier: targetAccount.tier || null,
           family: effectiveFamily,
           handoffStaged: pendingStaged,
           conversationId: payload?.conversationId || null,
           allLimited: Boolean(pickedInfo?.allLimited),
+          preservedUnsavedAlias: switchRes?.preservedUnsavedAlias || null,
         },
         null,
         2,
@@ -887,37 +1032,45 @@ async function renderSwapCommand(cmd, { payload, home, env, keyring = undefined 
     const pw = fam.weeklyPct !== null ? `7d:${fam.weeklyPct}%` : null;
     return `${label}: ${[p5, pw].filter(Boolean).join(' ')}`;
   };
-  const tierTag = switchRes.account.tier ? ` [${switchRes.account.tier}]` : '';
-  const emailTag = switchRes.account.maskedEmail ? ` (${switchRes.account.maskedEmail})` : '';
-  const arrow = switchRes.fromAlias ? `${switchRes.fromAlias} -> ${switchRes.account.alias}` : switchRes.account.alias;
+  const tierTag = targetAccount.tier ? ` [${targetAccount.tier}]` : '';
+  const emailTag = targetAccount.maskedEmail ? ` (${targetAccount.maskedEmail})` : '';
+  const arrow = fromAlias && fromAlias !== targetAccount.alias ? `${fromAlias} -> ${targetAccount.alias}` : targetAccount.alias;
   const quotaSummary = targetRow
     ? `${fmtFam('Gemini', targetRow.gemini)}  │  ${fmtFam('Claude', targetRow.claude)}`
     : '';
-  const viaWrapper = Boolean(env?.AGY_BAR_PROXY_WRAPPER === '1');
-  const nextStep = pendingStaged
-    ? viaWrapper
-      ? `Next: type /exit (or Ctrl+D twice) — agy-bar will seamlessly resume THIS exact session on "${switchRes.account.alias}".`
-      : `Next: exit agy and run "agy-bar handoff" (or enable "agy-bar proxy hook" for automatic /exit resume).`
-    : 'Next: open a new "agy" session to start using the switched account.';
+  const freshnessHint = formatCacheFreshnessHint(targetRow, now);
+  const nextStep = shouldDeferKeychain
+    ? `Next: type /exit (or Ctrl+D twice) — Keychain switches on exit & resumes THIS session on "${targetAccount.alias}" (cancel: /swap cancel).`
+    : pendingStaged
+      ? viaWrapper
+        ? `Next: type /exit (or Ctrl+D twice) — agy-bar will seamlessly resume THIS exact session on "${targetAccount.alias}".`
+        : `Note: this running session stays on the previous account; exit and run "agy-bar handoff" (or enable "agy-bar proxy hook") to use "${targetAccount.alias}".`
+      : `Note: this running session stays on the previous account; open a new "agy" session to use "${targetAccount.alias}".`;
 
+  const actionLabel = shouldDeferKeychain ? 'Staged switch' : 'Switched account';
   const lines = [
     color
-      ? `\x1b[32m✓\x1b[0m \x1b[1mSwitched account: ${arrow}${tierTag}\x1b[22m${emailTag}\x1b[2m (0 tokens)\x1b[22m`
-      : `✓ Switched account: ${arrow}${tierTag}${emailTag} (0 tokens)`,
+      ? `\x1b[32m✓\x1b[0m \x1b[1m${actionLabel}: ${arrow}${tierTag}\x1b[22m${emailTag}\x1b[2m (0 tokens)\x1b[22m`
+      : `✓ ${actionLabel}: ${arrow}${tierTag}${emailTag} (0 tokens)`,
   ];
   if (quotaSummary) {
-    lines.push(color ? `\x1b[36m${quotaSummary}\x1b[0m` : quotaSummary);
+    const stalePart = freshnessHint ? (color ? `  \x1b[2m(${freshnessHint})\x1b[22m` : `  (${freshnessHint})`) : '';
+    lines.push(`${color ? `\x1b[36m${quotaSummary}\x1b[0m` : quotaSummary}${stalePart}`);
   }
   if (pickedInfo?.allLimited) {
     lines.push(color ? '\x1b[33mNote: all accounts are currently LIMITED — picked earliest reset.\x1b[0m' : 'Note: all accounts are currently LIMITED — picked earliest reset.');
   }
-  if (switchRes.keyringWarning) {
+  if (switchRes?.preservedUnsavedAlias) {
+    const savedNote = `Preserved unsaved external login in vault as "${switchRes.preservedUnsavedAlias}".`;
+    lines.push(color ? `\x1b[33m${savedNote}\x1b[0m` : savedNote);
+  }
+  if (switchRes?.keyringWarning) {
     const warnLine = `Warning: OS keyring unavailable (${switchRes.keyringWarning}); wrote fallback token file only.`;
     lines.push(color ? `\x1b[33m${warnLine}\x1b[0m` : warnLine);
   }
   lines.push(color ? `\x1b[2m${nextStep}\x1b[22m` : nextStep);
   if (refreshedRows.length > 1) {
-    const rosterLine = `Specific account: ${formatRoster(refreshedRows)}  (/swap <#|prefix|alias> · /swap ls · /swap refresh)`;
+    const rosterLine = `Specific account: ${formatRoster(refreshedRows)}  (/swap <#|prefix|alias> · /swap cancel · /swap ls · /swap refresh)`;
     lines.push(color ? `\x1b[2m${rosterLine}\x1b[22m` : rosterLine);
   }
   return { text: lines.join('\n'), color };
@@ -1117,8 +1270,10 @@ export async function handlePreInvocationPayload(
   let result;
   if (cmd.kind === 'stats') {
     result = await renderStatsCommand(cmd, { home, env });
+  } else if (cmd.kind === 'swap-cancel') {
+    result = await renderSwapCancelCommand(cmd, { payload, home, env });
   } else if (cmd.kind === 'swap') {
-    result = await renderSwapCommand(cmd, { payload, home, env, keyring });
+    result = await renderSwapCommand(cmd, { payload, home, env, keyring, httpFn });
   } else if (cmd.kind === 'refresh') {
     result = await renderRefreshCommand(cmd, { home, env, keyring, httpFn });
   } else if (cmd.kind === 'weight') {

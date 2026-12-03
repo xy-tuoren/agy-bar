@@ -161,6 +161,7 @@ export function writePendingHandoff(
     toId = null,
     family = 'auto',
     wrapperPid = null,
+    deferredSwitch = false,
     createdAt = Date.now(),
   } = {},
   { baseDir = configDir(homedir()) } = {},
@@ -176,6 +177,7 @@ export function writePendingHandoff(
     toId: toId || null,
     family: family || 'auto',
     wrapperPid: pid,
+    deferredSwitch: Boolean(deferredSwitch),
     createdAt: Number(createdAt) || Date.now(),
   };
   writeFileAtomic(filePath, `${JSON.stringify(record, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
@@ -281,6 +283,24 @@ export function consumePendingHandoff({
     // Non-fatal cleanup error.
   }
   return shared;
+}
+
+export function clearPendingHandoff({
+  baseDir = configDir(homedir()),
+  cwd = null,
+  wrapperPid = null,
+  now = Date.now(),
+  platform = process.platform,
+} = {}) {
+  const removed = consumePendingHandoff({
+    baseDir,
+    cwd,
+    wrapperPid,
+    maxAgeMs: Number.MAX_SAFE_INTEGER,
+    now,
+    platform,
+  });
+  return removed;
 }
 
 export function findLatestConversationForCwd(
