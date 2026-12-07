@@ -146,6 +146,73 @@ test('launchAgyWithProxy invokes multi-account drift guard and announces repaire
   assert.ok(stderrOut.includes('saved refreshed token for "work"'));
 });
 
+test('launchAgyWithProxy announces external Keychain drift, untracked logins, and empty Keychain transparently (respecting --quiet and non-TTY hook)', async () => {
+  const runWithSync = async (rawArgs, syncResult, { isTTY = true } = {}) => {
+    let stderrOut = '';
+    const fakeSpawn = () => {
+      const child = new EventEmitter();
+      child.kill = () => {};
+      process.nextTick(() => child.emit('exit', 0, null));
+      return child;
+    };
+    await launchAgyWithProxy(rawArgs, {
+      proxyConfig: { mode: 'off', url: null, bypass: ['127.0.0.1'] },
+      env: {},
+      spawnFn: fakeSpawn,
+      stderr: {
+        isTTY,
+        write(chunk) {
+          stderrOut += chunk;
+        },
+      },
+      syncAccount: () => syncResult,
+    });
+    return stderrOut;
+  };
+
+  const driftMsg = await runWithSync(['--no-proxy', '--from-hook'], {
+    active: true,
+    synced: false,
+    adoptedExternal: true,
+    reason: 'followed-live-keychain',
+    previousAlias: 'xy57',
+    alias: 'xy06',
+  });
+  assert.ok(driftMsg.includes('OS Keychain changed externally ("xy57" -> "xy06") — following live Keychain'));
+
+  const untrackedMsg = await runWithSync(['--no-proxy', '--from-hook'], {
+    active: true,
+    synced: false,
+    reason: 'untracked-login',
+    alias: 'xy57',
+    externalEmail: 'ne***@example.com',
+  });
+  assert.ok(untrackedMsg.includes('OS Keychain holds an untracked login (ne***@example.com)'));
+
+  const emptyMsg = await runWithSync(['--no-proxy', '--from-hook'], {
+    active: true,
+    synced: false,
+    reason: 'empty-active',
+    alias: 'xy57',
+  });
+  assert.ok(emptyMsg.includes('OS Keychain is empty (previously "xy57") — leaving logged out'));
+
+  // Non-TTY shell hook & --quiet stay silent so piped scripts are unaffected.
+  const nonTtyHook = await runWithSync(
+    ['--no-proxy', '--from-hook'],
+    { active: true, synced: false, adoptedExternal: true, previousAlias: 'xy57', alias: 'xy06' },
+    { isTTY: false },
+  );
+  assert.equal(nonTtyHook, '');
+
+  const quietOut = await runWithSync(
+    ['--no-proxy', '--quiet'],
+    { active: true, synced: false, adoptedExternal: true, previousAlias: 'xy57', alias: 'xy06' },
+    { isTTY: true },
+  );
+  assert.equal(quietOut, '');
+});
+
 test('launchAgyWithProxy supports pre-launch auto-switch and exit-and-resume auto-handoff loop (skipping -p print mode)', async () => {
   assert.deepEqual(
     parseRunArgs(['--auto-switch', '--auto-handoff', '--family', 'claude', '--model', 'claude-opus-4-6']).options,

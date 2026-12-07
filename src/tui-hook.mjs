@@ -1158,6 +1158,13 @@ async function renderRefreshCommand(cmd, { home, env, keyring = undefined, httpF
     : `✓ Refreshed ${summary.refreshed.length} account(s)${viaNote}${failNote} (0 tokens)`;
 
   const lines = [header];
+  for (const item of summary.refreshed) {
+    if (item.tierChanged) {
+      const wtPart = item.weightChanged ? ` (weight ${item.previousWeight} -> ${item.weight})` : '';
+      const msg = `  • ${item.alias}: tier ${item.previousTier} -> ${item.tier}${wtPart}`;
+      lines.push(color ? `\x1b[36m${msg}\x1b[0m` : msg);
+    }
+  }
   for (const fail of summary.failed) {
     const tag = fail.revoked ? ' [REVOKED]' : '';
     lines.push(

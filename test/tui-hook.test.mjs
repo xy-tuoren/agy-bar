@@ -501,9 +501,10 @@ test('handlePreInvocationPayload executes zero-token /swap and stages exact-sess
     assert.ok(wtMsg.includes('-> 0 (manual only)'));
 
     // /swap refresh runs live quota refresh via injected httpFn with 0 tokens.
+    let refreshTierId = 'g1-ultra-tier';
     const mockHttp = async (url) => {
       if (url.endsWith(':loadCodeAssist')) {
-        return { status: 200, json: { cloudaicompanionProject: 'proj-swap', paidTier: { id: 'g1-ultra-tier' } } };
+        return { status: 200, json: { cloudaicompanionProject: 'proj-swap', paidTier: { id: refreshTierId } } };
       }
       if (url.endsWith(':retrieveUserQuotaSummary')) {
         return {
@@ -530,6 +531,15 @@ test('handlePreInvocationPayload executes zero-token /swap and stages exact-sess
     assert.ok(refMsg.includes('Refreshed 1 account(s) (0 tokens)'));
     assert.ok(refMsg.includes('77%'));
     assert.ok(refMsg.includes('88%'));
+
+    // Subsequent `/swap refresh` immediately detects tier change (ULTRA -> FREE) and reports it.
+    refreshTierId = 'free-tier';
+    const refDowngrade = await handlePreInvocationPayload(
+      { invocationNum: 0, lastUserInput: '/swap refresh 1 --no-proxy --plain' },
+      { home: fakeHome, env: {}, keyring: memKeyring, httpFn: mockHttp },
+    );
+    const refDowngradeMsg = refDowngrade.injectSteps[0].errorMessage.userMessage;
+    assert.ok(refDowngradeMsg.includes('tier ULTRA -> FREE'));
 
     // Multi-tab `/swap` (next) excludes THIS session's own accountId (not global state.activeAccountId)
     // and stages a wrapper-PID-isolated pending handoff file!

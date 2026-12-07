@@ -775,6 +775,30 @@ export function buildHandoffResumeArgs(originalAgyArgs = [], promptText, targetO
   return preserved;
 }
 
+function announceAccountSync(syncRes, { stderr, quiet = false, canAnnounce = !quiet } = {}) {
+  if (!syncRes || quiet) return;
+  if (syncRes.synced) {
+    const msg = syncRes.repairedFrom
+      ? `agy-bar: restored active account "${syncRes.alias}" (saved refreshed token for "${syncRes.repairedFrom}")\n`
+      : `agy-bar: synced active account "${syncRes.alias}"\n`;
+    stderr.write(msg);
+    return;
+  }
+  if (!canAnnounce) return;
+  if (syncRes.adoptedExternal && syncRes.alias) {
+    const fromPart = syncRes.previousAlias ? `"${syncRes.previousAlias}" -> ` : '';
+    stderr.write(`agy-bar: OS Keychain changed externally (${fromPart}"${syncRes.alias}") — following live Keychain\n`);
+  } else if (syncRes.reason === 'untracked-login') {
+    const who = syncRes.externalEmail ? ` (${syncRes.externalEmail})` : '';
+    stderr.write(
+      `agy-bar: OS Keychain holds an untracked login${who} — leaving untouched (run "agy-bar account save <alias>" to track it)\n`,
+    );
+  } else if (syncRes.reason === 'empty-active') {
+    const prevPart = syncRes.alias ? ` (previously "${syncRes.alias}")` : '';
+    stderr.write(`agy-bar: OS Keychain is empty${prevPart} — leaving logged out\n`);
+  }
+}
+
 export async function launchAgyWithProxy(
   rawArgs = [],
   {
@@ -805,16 +829,13 @@ export async function launchAgyWithProxy(
   const noProxy = options.noProxy || envNoProxy;
   const executable = options.agyBin || env.AGY_BIN || 'agy';
 
+  const canAnnounce = !options.quiet && (!options.fromHook || Boolean(stderr?.isTTY));
+
   // Multi-terminal drift guard: no-op (<0.1ms) unless user has activated agy-bar accounts.
   if (typeof syncAccount === 'function') {
     try {
       const syncRes = syncAccount();
-      if (syncRes?.synced && !options.quiet) {
-        const msg = syncRes.repairedFrom
-          ? `agy-bar: restored active account "${syncRes.alias}" (saved refreshed token for "${syncRes.repairedFrom}")\n`
-          : `agy-bar: synced active account "${syncRes.alias}"\n`;
-        stderr.write(msg);
-      }
+      announceAccountSync(syncRes, { stderr, quiet: options.quiet, canAnnounce });
     } catch {
       // Never block launching agy if account sync encounters an unexpected error.
     }
@@ -842,8 +863,6 @@ export async function launchAgyWithProxy(
     execCmd,
     probePort,
   });
-
-  const canAnnounce = !options.quiet && (!options.fromHook || Boolean(stderr?.isTTY));
 
   if (resolved.active) {
     const check = await probePort(resolved.host, resolved.port, 500);
@@ -1010,7 +1029,8 @@ export async function launchAgyWithProxy(
       // terminal's background token refresh cannot hijack the handoff back to an old account.
       if (typeof syncAccount === 'function') {
         try {
-          syncAccount();
+          const hopSyncRes = syncAccount();
+          announceAccountSync(hopSyncRes, { stderr, quiet: options.quiet, canAnnounce });
         } catch {
           // Non-fatal; proceed with resume.
         }

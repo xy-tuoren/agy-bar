@@ -4,8 +4,10 @@ import { homedir } from 'node:os';
 import { connect as tlsConnect } from 'node:tls';
 import { createGunzip, createInflate } from 'node:zlib';
 import {
+  DEFAULT_ACCOUNT_WEIGHT,
   decodeGoKeyringValue,
   markAccountAuthStatus,
+  normalizeAccountWeight,
   readAccountIndex,
   readAccountSecretById,
   resolveAccountTarget,
@@ -445,6 +447,7 @@ export async function refreshSingleAccountQuota(
     httpFn = httpRequestJsonWithProxy,
     now = Date.now(),
     timeoutMs = 15_000,
+    refreshTier = true,
   } = {},
 ) {
   const rawSecret = readAccountSecretById(slot.id, { baseDir, keyring });
@@ -468,12 +471,17 @@ export async function refreshSingleAccountQuota(
       timeoutMs,
     });
 
-  // Reuse 24h cached Code Assist project & tier when valid to cut requests in half.
+  // By default (refreshTier = true), query loadCodeAssist on explicit refresh so membership
+  // upgrades/downgrades (FREE <-> PRO <-> ULTRA) are picked up immediately rather than waiting 24h.
+  // Callers opting into refreshTier = false reuse the 24h cached projectId & tier to cut requests in half.
   let projectId = null;
-  let tier = slot.tier || null;
+  const previousTier = slot.tier || null;
+  const previousWeight = normalizeAccountWeight(slot.weight, { fallback: DEFAULT_ACCOUNT_WEIGHT });
+  let tier = previousTier;
   let usedMemo = false;
   const memo = slot.cloudProjectCache;
   if (
+    !refreshTier &&
     memo &&
     typeof memo.projectId === 'string' &&
     memo.projectId.trim() &&
@@ -491,7 +499,7 @@ export async function refreshSingleAccountQuota(
       throw new Error(`loadCodeAssist failed (${sanitizeErrorSnippet(infoRes)})`);
     }
     const foundProject = extractCloudProjectId(infoRes.json.cloudaicompanionProject);
-    const foundTier = normalizeCloudTier(infoRes.json.paidTier || infoRes.json.currentTier);
+    const foundTier = normalizeCloudTier(infoRes.json.paidTier) || normalizeCloudTier(infoRes.json.currentTier);
     if (!foundProject) {
       throw new Error('No Antigravity Code Assist project bound to this account.');
     }
@@ -561,11 +569,19 @@ export async function refreshSingleAccountQuota(
   const quotaKey = updatedSlot?.quotaKey || slot.quotaKey || slot.emailHash || slot.id;
   replaceAccountQuotaSnapshot(quotaKey, buckets, { baseDir, now });
 
+  const resolvedTier = updatedSlot?.tier || tier || null;
+  const resolvedWeight = normalizeAccountWeight(updatedSlot?.weight, { fallback: previousWeight });
+
   return {
     id: slot.id,
     alias: slot.alias,
     maskedEmail: updatedSlot?.maskedEmail || slot.maskedEmail || null,
-    tier: updatedSlot?.tier || tier || null,
+    tier: resolvedTier,
+    previousTier,
+    tierChanged: Boolean(previousTier && resolvedTier && previousTier !== resolvedTier),
+    weight: resolvedWeight,
+    previousWeight,
+    weightChanged: resolvedWeight !== previousWeight,
     tokenRefreshed: Boolean(tokenRes.refreshedRaw),
     bucketsUpdated: Object.keys(buckets),
   };
@@ -587,6 +603,7 @@ export async function refreshAccountQuotas({
   jitterMs = 200,
   now = Date.now(),
   timeoutMs = 15_000,
+  refreshTier = true,
 } = {}) {
   const index = readAccountIndex({ baseDir });
   if (index.accounts.length === 0) {
@@ -639,6 +656,7 @@ export async function refreshAccountQuotas({
         httpFn,
         now,
         timeoutMs,
+        refreshTier,
       });
       refreshed.push(info);
     } catch (err) {

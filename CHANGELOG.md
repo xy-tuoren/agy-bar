@@ -2,6 +2,14 @@
 
 All notable changes to **agy-bar** are documented here.
 
+## [1.5.6] - 2026-12-06
+
+### Improved
+- **Transparent External Keychain Drift Notices & Live Tier/Weight Refresh (`src/proxy.mjs`, `src/account-store.mjs`, `src/account-refresh.mjs`, `src/tui-hook.mjs`, `bin/agy-bar.mjs`)**:
+  - Added clear one-line stderr notices on interactive `agy` launch whenever OS Keychain changed outside `agy-bar` (external account switch, untracked login with masked email, or empty/logged-out Keychain), while keeping normal launches, `--quiet`, and non-TTY shell-hook calls completely silent.
+  - Updated explicit quota refreshes (`/swap refresh`, `/swap --refresh`, `agy-bar account refresh`, `agy-bar switch --refresh`) to query live `loadCodeAssist` membership tiers by default (`refreshTier = true`, with opt-in `refreshTier: false` for 24h cached fast mode) and fixed empty `paidTier: {}` responses falling back cleanly to `currentTier`.
+  - Updated `updateAccountRefreshMetadata` to automatically re-sync tier-derived default weights (`ULTRA=80 / PRO=60 / FREE=20`) when membership tiers upgrade or downgrade for non-explicit weights, while strictly preserving any user-pinned weights (`weightExplicit: true` or legacy custom weights), and surfaced tier/weight transitions inline during refresh output.
+
 ## [1.5.5] - 2026-12-03
 
 ### Changed & Improved

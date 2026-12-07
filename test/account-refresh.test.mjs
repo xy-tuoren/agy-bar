@@ -204,7 +204,7 @@ test('refreshAccountQuotas refreshes expired OAuth token, caches project 24h, pa
     assert.equal(r2.gemini.fiveHourPct, 62);
     assert.equal(r2.claude.fiveHourPct, 40);
 
-    // Second refresh of ultra1 reuses 24h cached projectId (zero loadCodeAssist call and zero OAuth refresh!).
+    // Second refresh of ultra1 with refreshTier: false reuses 24h cached projectId (zero loadCodeAssist call and zero OAuth refresh!).
     const callsBefore = calls.length;
     await refreshAccountQuotas({
       targets: ['ultra1'],
@@ -215,6 +215,7 @@ test('refreshAccountQuotas refreshes expired OAuth token, caches project 24h, pa
       httpFn,
       jitterMs: 0,
       now: now + 60_000,
+      refreshTier: false,
     });
     const newCalls = calls.slice(callsBefore);
     assert.equal(newCalls.length, 1);
@@ -247,6 +248,99 @@ test('refreshAccountQuotas refreshes expired OAuth token, caches project 24h, pa
     });
     const r2After = listAccountsWithQuota({ baseDir, now: now + 120_000 }).find((r) => r.alias === 'pro2');
     assert.equal(r2After.weight, 95);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('refreshAccountQuotas queries live tier by default, handles empty paidTier fallback, and re-syncs non-explicit weights only', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'agy-bar-tier-sync-'));
+  const baseDir = configDir(home);
+  const keyring = createMemoryKeyring();
+  const now = Date.parse('2026-12-06T12:00:00Z');
+
+  try {
+    const tok1 = makeFakeToken({ email: 'a@example.com', sub: 'sub-a', access: 'ya29.a', refresh: '1//ref-a', expiry: '2026-12-06T14:00:00Z' });
+    const tok2 = makeFakeToken({ email: 'b@example.com', sub: 'sub-b', access: 'ya29.b', refresh: '1//ref-b', expiry: '2026-12-06T14:00:00Z' });
+
+    writeActiveAgyCredential(tok1, { home, keyring });
+    saveCurrentAccount({ alias: 'acctA', baseDir, home, keyring, now });
+    writeActiveAgyCredential(tok2, { home, keyring });
+    saveCurrentAccount({ alias: 'acctB', baseDir, home, keyring, now: now + 10 });
+
+    let phase = 1;
+    const loadCalls = [];
+    const httpFn = async (url, opts) => {
+      if (url.endsWith(':loadCodeAssist')) {
+        loadCalls.push({ phase, auth: opts.headers.Authorization });
+        if (opts.headers.Authorization === 'Bearer ya29.a') {
+          return phase === 1
+            ? { status: 200, json: { cloudaicompanionProject: 'proj-a', paidTier: { id: 'g1-ultra-tier' } } }
+            : { status: 200, json: { cloudaicompanionProject: 'proj-a', paidTier: {}, currentTier: { id: 'free-tier' } } };
+        }
+        return phase === 1
+          ? { status: 200, json: { cloudaicompanionProject: 'proj-b', currentTier: { id: 'g1-pro-tier' } } }
+          : { status: 200, json: { cloudaicompanionProject: 'proj-b', paidTier: { id: 'g1-ultra-tier' } } };
+      }
+      if (url.endsWith(':retrieveUserQuotaSummary')) {
+        return {
+          status: 200,
+          json: {
+            groups: [
+              { buckets: [{ bucketId: 'gemini-5h', remainingFraction: 0.9, resetTime: '2026-12-06T16:00:00Z' }] },
+            ],
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    // Phase 1: acctA -> ULTRA (auto weight 80), acctB -> PRO (auto weight 60).
+    await refreshAccountQuotas({ baseDir, home, keyring, proxyUrl: null, httpFn, jitterMs: 0, now });
+    let rows = listAccountsWithQuota({ baseDir, now });
+    assert.equal(rows.find((r) => r.alias === 'acctA').tier, 'ULTRA');
+    assert.equal(rows.find((r) => r.alias === 'acctA').weight, 80);
+    assert.equal(rows.find((r) => r.alias === 'acctB').tier, 'PRO');
+    assert.equal(rows.find((r) => r.alias === 'acctB').weight, 60);
+
+    // Pin acctB weight explicitly to 95; leave acctA auto-managed.
+    setAccountWeight('acctB', 95, { baseDir, now: now + 1000 });
+
+    // Phase 2 (just 2 minutes later — well inside 24h memo TTL):
+    // acctA downgrades ULTRA -> FREE (with empty paidTier: {} falling back to currentTier) and auto-weight drops 80 -> 20;
+    // acctB upgrades PRO -> ULTRA, keeping its explicitly pinned weight 95!
+    phase = 2;
+    const summary2 = await refreshAccountQuotas({
+      baseDir,
+      home,
+      keyring,
+      proxyUrl: null,
+      httpFn,
+      jitterMs: 0,
+      now: now + 120_000,
+    });
+    assert.equal(loadCalls.filter((c) => c.phase === 2).length, 2);
+
+    const aInfo = summary2.refreshed.find((r) => r.alias === 'acctA');
+    const bInfo = summary2.refreshed.find((r) => r.alias === 'acctB');
+    assert.equal(aInfo.tierChanged, true);
+    assert.equal(aInfo.previousTier, 'ULTRA');
+    assert.equal(aInfo.tier, 'FREE');
+    assert.equal(aInfo.weightChanged, true);
+    assert.equal(aInfo.previousWeight, 80);
+    assert.equal(aInfo.weight, 20);
+
+    assert.equal(bInfo.tierChanged, true);
+    assert.equal(bInfo.previousTier, 'PRO');
+    assert.equal(bInfo.tier, 'ULTRA');
+    assert.equal(bInfo.weightChanged, false);
+    assert.equal(bInfo.weight, 95);
+
+    rows = listAccountsWithQuota({ baseDir, now: now + 120_000 });
+    assert.equal(rows.find((r) => r.alias === 'acctA').tier, 'FREE');
+    assert.equal(rows.find((r) => r.alias === 'acctA').weight, 20);
+    assert.equal(rows.find((r) => r.alias === 'acctB').tier, 'ULTRA');
+    assert.equal(rows.find((r) => r.alias === 'acctB').weight, 95);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

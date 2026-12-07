@@ -1132,7 +1132,13 @@ export function syncActiveAccountBeforeLaunch({
       const matched = matchSlotForToken(index.accounts, currentInfo);
       if (!matched) {
         // User signed into a brand-new untracked account directly via `agy`; never clobber it.
-        return { active: true, synced: false, reason: 'untracked-login', alias: desired.alias };
+        return {
+          active: true,
+          synced: false,
+          reason: 'untracked-login',
+          alias: desired.alias,
+          externalEmail: currentInfo.maskedEmail || null,
+        };
       }
 
       if (matched.id === desired.id) {
@@ -1299,13 +1305,16 @@ export function updateAccountRefreshMetadata(
         }
       }
 
+      const prevTier = slot.tier || null;
+      const prevWeight = normalizeAccountWeight(slot.weight, { fallback: DEFAULT_ACCOUNT_WEIGHT });
       if (tier !== undefined && tier !== null) {
         nextSlot.tier = tier;
-        // Auto-apply sensible tier-based default weight only for untouched default slots.
-        if (
-          slot.weightExplicit !== true &&
-          normalizeAccountWeight(slot.weight, { fallback: DEFAULT_ACCOUNT_WEIGHT }) === DEFAULT_ACCOUNT_WEIGHT
-        ) {
+        // Auto-sync tier-based default weight unless the user explicitly pinned a custom weight.
+        const isAutoManagedWeight =
+          slot.weightExplicit === false ||
+          (slot.weightExplicit !== true &&
+            (prevWeight === DEFAULT_ACCOUNT_WEIGHT || (prevTier && prevWeight === defaultWeightForTier(prevTier))));
+        if (isAutoManagedWeight) {
           nextSlot.weight = defaultWeightForTier(tier);
           nextSlot.weightExplicit = false;
         }

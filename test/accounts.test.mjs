@@ -208,6 +208,7 @@ test('multi-terminal drift guard repairs background refresh overwrite without cl
     const untouched = syncActiveAccountBeforeLaunch({ baseDir, home, keyring, now: 5000 });
     assert.equal(untouched.synced, false);
     assert.equal(untouched.reason, 'untracked-login');
+    assert.equal(untouched.externalEmail, 'ne***@example.com');
     assert.equal(readActiveAgyCredential({ home, keyring }).raw, tokUnknown);
 
     // 3b) Switching away from an unsaved external login auto-preserves it into the vault (zero credential loss)!

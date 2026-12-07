@@ -1868,6 +1868,12 @@ async function handleAccountCommand(args) {
       console.log(
         `Refreshed ${refreshSummary.refreshed.length} account(s)${viaNote}${refreshSummary.failed.length ? ` (${refreshSummary.failed.length} failed)` : ''}.`,
       );
+      for (const item of refreshSummary.refreshed) {
+        if (item.tierChanged) {
+          const wtPart = item.weightChanged ? ` (weight ${item.previousWeight} -> ${item.weight})` : '';
+          console.log(`  • ${item.alias}: tier ${item.previousTier} -> ${item.tier}${wtPart}`);
+        }
+      }
       for (const fail of refreshSummary.failed) {
         console.log(`  ✗ ${fail.alias}${fail.maskedEmail ? ` (${fail.maskedEmail})` : ''}: ${fail.error}`);
       }
