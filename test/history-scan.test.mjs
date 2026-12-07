@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -8,9 +10,13 @@ import {
   getOrRefreshUsageSummary,
   parseStepUsageMetadata,
   readConversationParentMap,
+  readUsageSummary,
   resolveModelEnum,
   saveUsageSummary,
+  scanCachePath,
+  scanConversationHistory,
 } from '../src/history-scan.mjs';
+import { requestHistoryRefresh } from '../src/history-refresh.mjs';
 
 function encodeVarint(n) {
   let v = BigInt(n);
@@ -87,7 +93,7 @@ test('getOrRefreshUsageSummary returns cached totals and increments live deltas 
         { session: 'conv-live-123456', model: 'Gemini 4 Carbon', ts: now - 3 * 86_400_000, input: 100_000, output: 10_000, cacheRead: 900_000 },
         { session: 'conv-live-123456', model: 'Gemini 4 Carbon', ts: now - 1000, input: 50_000, output: 5_000, cacheRead: 450_000 },
       ],
-      { now },
+      { now, useLocalSources: false },
     );
     assert.equal(initial.todayTokens, 505_000);
     assert.equal(initial.weekTokens, 1_515_000);
@@ -131,7 +137,7 @@ test('computeUsageSummary rolls up nested subagent costs into parent session wit
     'grand-cccc-33333': 'child-bbbb-22222',
   };
 
-  const summary = computeUsageSummary(entries, { now, parentMap });
+  const summary = computeUsageSummary(entries, { now, parentMap, useLocalSources: false });
   // Today total is exact ($3.00 + $1.50 + $0.60 = $5.10), NEVER double-counted.
   assert.equal(summary.todayCostUsd, 5.1);
   // Parent session includes itself + child + grandchild ($5.10).
@@ -187,4 +193,165 @@ test('computeUsageSummary rolls up nested subagent costs into parent session wit
       rmSync(dbDir, { recursive: true, force: true });
     }
   }
+});
+
+async function historyFixture(t) {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } catch {
+    t.skip('SQLite unavailable on this Node version');
+    return null;
+  }
+  const home = mkdtempSync(join(tmpdir(), 'agy-bar-history-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const baseDir = join(home, '.gemini', 'config', 'agy-bar');
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  const timestamp = pbTimestamp(Math.floor(Date.now() / 1000) - 2);
+  const metadata = (input) => Buffer.concat([
+    pbBytes(1, timestamp), pbBytes(8, timestamp),
+    pbBytes(9, Buffer.concat([pbVarint(1, 1535), pbVarint(2, input)])),
+  ]);
+  function create(name, input, count = 1) {
+    const path = join(convDir, `${name}.db`);
+    const db = new DatabaseSync(path);
+    try {
+      db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB); BEGIN');
+      const insert = db.prepare('INSERT INTO steps VALUES (15, 3, ?)');
+      const payload = metadata(input);
+      for (let i = 0; i < count; i++) insert.run(payload);
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+    return path;
+  }
+  return { options: { home, baseDir }, create, DatabaseSync, metadata };
+}
+
+test('a large active WAL conversation yields between batches and cannot starve other DBs', async (t) => {
+  const fixture = await historyFixture(t);
+  if (!fixture) return;
+  const { options, create, DatabaseSync, metadata } = fixture;
+  const activePath = create('active', 10, 2048);
+  create('old', 100);
+  create('middle', 200);
+  const writer = new DatabaseSync(activePath);
+  let writes = 0;
+  let timer;
+  try {
+    writer.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0');
+    const insert = writer.prepare('INSERT INTO steps VALUES (15, 3, ?)');
+    const payload = metadata(10);
+    function writeAgain() {
+      insert.run(payload);
+      writes++;
+      timer = setImmediate(writeAgain);
+    }
+    timer = setImmediate(writeAgain);
+    const first = await scanConversationHistory(options);
+    clearImmediate(timer);
+    assert.ok(writes > 0, 'writer ran while scan was still in progress');
+    assert.equal(first.incomplete, false);
+    assert.deepEqual(new Set(first.entries.map((e) => e.session)), new Set(['active', 'old', 'middle']));
+    const refreshed = await scanConversationHistory(options);
+    assert.equal(refreshed.entries.length, 2050 + writes);
+    assert.equal(refreshed.cachedDbs, 2);
+    assert.equal(refreshed.scannedDbs, 1);
+    assert.equal((await scanConversationHistory(options)).cachedDbs, 3);
+  } finally {
+    clearImmediate(timer);
+    writer.close();
+  }
+});
+
+test('a first read under an exclusive lock is retried after unlock and cannot publish an undercount', async (t) => {
+  const fixture = await historyFixture(t);
+  if (!fixture) return;
+  const { options, create, DatabaseSync } = fixture;
+  create('known', 300);
+  const baseline = await getOrRefreshUsageSummary(options);
+  const path = create('locked', 400);
+  const writer = new DatabaseSync(path);
+  try {
+    writer.exec('BEGIN EXCLUSIVE');
+    const locked = await scanConversationHistory(options);
+    assert.equal(locked.incomplete, true);
+    assert.equal(locked.entries.length, 1);
+    assert.deepEqual(await getOrRefreshUsageSummary({ ...options, maxAgeMs: 0 }), baseline);
+    assert.deepEqual(readUsageSummary(options), baseline);
+  } finally {
+    writer.close();
+  }
+  const unlocked = await scanConversationHistory(options);
+  assert.equal(unlocked.incomplete, false);
+  assert.equal(unlocked.scannedDbs, 1);
+  assert.equal(unlocked.cachedDbs, 1);
+  assert.equal((await getOrRefreshUsageSummary({ ...options, maxAgeMs: 0 })).totalTokens, 700);
+});
+
+test('an uninitialized conversation does not block ready DBs and is picked up when its schema is created', async (t) => {
+  const fixture = await historyFixture(t);
+  if (!fixture) return;
+  const { options, create, DatabaseSync } = fixture;
+  create('ready', 150);
+  const emptyPath = join(options.home, '.gemini', 'antigravity-cli', 'conversations', 'new.db');
+  new DatabaseSync(emptyPath).close();
+  assert.equal((await getOrRefreshUsageSummary(options)).totalTokens, 150);
+  create('new', 200);
+  assert.equal((await getOrRefreshUsageSummary({ ...options, maxAgeMs: 0 })).totalTokens, 350);
+});
+
+test('statusline returns immediately and retains the last complete totals while one worker rebuilds the cache', async (t) => {
+  const fixture = await historyFixture(t);
+  if (!fixture) return;
+  const { options, create } = fixture;
+  create('a', 100);
+  create('b', 200);
+  const workers = [];
+  const requestRefresh = (args) => requestHistoryRefresh({
+    ...args,
+    spawnFn: (...spawnArgs) => {
+      const worker = spawn(...spawnArgs);
+      const exit = once(worker, 'exit');
+      workers.push(async () => {
+        // The statusline releases this handle. The test needs it referenced until the child exits.
+        worker.ref();
+        const [code] = await exit;
+        assert.equal(code, 0);
+      });
+      return worker;
+    },
+  });
+  const now = Date.now();
+  const tick = (at) => getOrRefreshUsageSummary({ ...options, now: at, requestRefresh });
+  const initial = await Promise.all([tick(now), tick(now)]);
+  assert.deepEqual(initial, [{ partial: true }, { partial: true }]);
+  assert.equal(workers.length, 1);
+  await workers[0]();
+  const complete = readUsageSummary(options);
+  assert.equal(complete.totalTokens, 300);
+  assert.deepEqual(await tick(complete.updatedAt + 1), complete);
+  assert.equal(workers.length, 1);
+
+  rmSync(scanCachePath(options.baseDir));
+  create('c', 400);
+  const later = complete.updatedAt + 5 * 60_000 + 1;
+  const pending = await tick(later);
+  assert.equal(pending.totalTokens, 300);
+  assert.equal(pending.partial, undefined);
+  assert.equal(workers.length, 2);
+  await workers[1]();
+  assert.equal(readUsageSummary(options).totalTokens, 700);
+});
+
+test('computeUsageSummary uses the local day including its start and excluding the next midnight', () => {
+  const now = new Date(2026, 10, 26, 12).getTime();
+  const start = new Date(2026, 10, 26).getTime();
+  const end = new Date(2026, 10, 27).getTime();
+  const entries = [start - 1, start, end - 1, end].map((ts, i) => ({ ts, input: (i + 1) * 100 }));
+  const summary = computeUsageSummary(entries, { now, useLocalSources: false });
+  assert.equal(summary.todayTokens, 500);
+  assert.equal(summary.totalTokens, 1000);
 });
