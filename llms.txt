@@ -6,8 +6,8 @@
 
 - [AI Agent Installation Runbook](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/AGENTS.md): Exact prerequisite checks, non-interactive installation flags, shell-hook consent rule, and safety boundaries.
 - [Companion Agent Skill (`/agy-bar`)](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/skills/agy-bar/SKILL.md): Post-install CLI operations for configuring themes, presets, no-TUN proxy, tab titles, stats, and debugging.
-- [README (English)](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/README.md): Full feature overview, complete badge/threshold reference, and configuration docs.
-- [README (Simplified Chinese)](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/README.zh-CN.md): Complete Chinese documentation and badge reference.
+- The quick start covers installation, everyday commands, updates, and uninstall. [English](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/README.md) · [简体中文](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/README.zh-CN.md)
+- The reference covers badge thresholds, tab states, configuration, privacy, and troubleshooting. [English](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/docs/reference.md) · [简体中文](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/docs/reference.zh-CN.md)
 - [Changelog](https://raw.githubusercontent.com/xy-tuoren/agy-bar/main/CHANGELOG.md): Release history and breaking/feature notes.
 - [npm Package](https://www.npmjs.com/package/agy-bar): Published via OIDC Trusted Publishing with Sigstore provenance.
 

@@ -41,6 +41,7 @@
     "CHANGELOG.md",
     "llms.txt",
     "bin/",
+    "docs/",
     "src/",
     "skills/",
     "README.md",
