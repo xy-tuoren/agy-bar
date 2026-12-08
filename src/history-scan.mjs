@@ -296,11 +296,19 @@ function snapshotWhileScanning(existing, todayKey, sessionId) {
   return { totalTokens: existing.totalTokens };
 }
 
+export function isUsageSummaryFresh(summary, { now = Date.now(), maxAgeMs = 5 * 60_000, hasRunningSubagents = false } = {}) {
+  const ttl = hasRunningSubagents ? Math.min(maxAgeMs, 20_000) : maxAgeMs;
+  return Boolean(
+    summary && !summary.partial && summary.date === localDateKey(now) &&
+    typeof summary.updatedAt === 'number' && now - summary.updatedAt < ttl,
+  );
+}
+
 export async function getOrRefreshUsageSummary({
   home = homedir(),
   baseDir = configDir(home),
   now = Date.now(),
-  maxAgeMs = 5 * 60 * 1000,
+  maxAgeMs = 5 * 60_000,
   sessionId = null,
   deltaTokens = 0,
   deltaCostUsd = 0,
@@ -313,15 +321,7 @@ export async function getOrRefreshUsageSummary({
   const todayKey = localDateKey(now);
   const existing = readUsageSummary({ baseDir });
   const shortSid = sessionId ? String(sessionId).slice(0, 16) : null;
-  const effectiveMaxAgeMs = hasRunningSubagents ? Math.min(maxAgeMs, 20_000) : maxAgeMs;
-
-  if (
-    existing &&
-    !existing.partial &&
-    existing.date === todayKey &&
-    typeof existing.updatedAt === 'number' &&
-    now - existing.updatedAt < effectiveMaxAgeMs
-  ) {
+  if (isUsageSummaryFresh(existing, { now, maxAgeMs, hasRunningSubagents })) {
     if (deltaTokens > 0 || deltaCostUsd > 0) {
       const nextRecent = { ...(existing.recentSessionCosts || {}) };
       if (shortSid && deltaCostUsd > 0) {

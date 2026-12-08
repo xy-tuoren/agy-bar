@@ -1,23 +1,48 @@
+import { fork } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { computeSwapHint } from './account-quota.mjs';
-import { readAccountIndex, readActiveAccountState } from './account-store.mjs';
-import { classifyAgentActivity, extractNativeCostUsd } from './agent-state.mjs';
-import { sanitizeText } from './ansi.mjs';
+import { countRunningSubagents, extractNativeCostUsd } from './agent-state.mjs';
 import { loadConfig } from './config.mjs';
-import { readGitInfo } from './git.mjs';
-import { requestHistoryRefresh } from './history-refresh.mjs';
-import { getOrRefreshUsageSummary } from './history-scan.mjs';
-import { maybeTriggerBackgroundPricingSync } from './pricing-sync.mjs';
-import { extractAccountKey, syncSharedQuota } from './quota-sync.mjs';
+import { getOrRefreshUsageSummary, isUsageSummaryFresh, readUsageSummary } from './history-scan.mjs';
 import { renderFallback, renderStatusline } from './render.mjs';
-import { readConversationSummaryTitle, readLatestStepTiming } from './step-timing.mjs';
-import { buildTabTitle, syncTabTitle } from './tab-title.mjs';
-import { deriveSessionId, maybeCaptureRedactedPayload, peekSessionState, recordTelemetry, resolveSessionTitles } from './telemetry.mjs';
-import { isNativeTitleActive, readNativeTitleMarker, shouldForceStatuslineTabSync, touchNativeTitleMarker } from './title.mjs';
+import { maybeCaptureRedactedPayload, peekSessionState, recordTelemetry } from './telemetry.mjs';
 
-const GIT_DIRTY_CACHE_MS = 3000;
+// Keep the hook well inside AGY's deadline even when a native SQLite query or a workspace read blocks.
+const PROBE_BUDGET_MS = 500;
+const probeScript = new URL('./statusline-probes.mjs', import.meta.url);
+
+function readProbes(request, env) {
+  return new Promise((resolve) => {
+    const result = {};
+    let child;
+    try {
+      child = fork(probeScript, [], {
+        env, execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'], windowsHide: true,
+      });
+    } catch {
+      resolve(result);
+      return;
+    }
+    let done = false;
+    const timer = setTimeout(() => finish(true), PROBE_BUDGET_MS);
+    function finish(cancel = false) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (cancel) {
+        child.kill('SIGKILL');
+        if (child.connected) child.disconnect();
+      }
+      child.unref();
+      resolve(result);
+    }
+    child.on('message', (fields) => Object.assign(result, fields));
+    child.once('disconnect', () => finish());
+    child.on('error', () => finish(true));
+    child.send(request, (err) => { if (err) finish(true); });
+  });
+}
 
 export async function runStatusline({ stdin = process.stdin, stdout = process.stdout, env = process.env, argv = process.argv } = {}) {
   let raw = '';
@@ -33,169 +58,46 @@ export async function runStatusline({ stdin = process.stdin, stdout = process.st
     const payload = JSON.parse(raw);
     const now = Date.now();
     maybeCaptureRedactedPayload(payload);
-    const activeAccountState = readActiveAccountState();
-    const accountIndex = readAccountIndex();
     const prevSession = peekSessionState(payload);
-
-    // Resolve and stick this window's owning account (ground-truth payload email match -> sticky session -> active fallback).
-    let sessionAccount = null;
-    const liveAccountKey = extractAccountKey(payload, { fallbackAccountKey: null });
-    const hasLiveAccountIdentity = Boolean(liveAccountKey && liveAccountKey !== 'default');
-    if (accountIndex.accounts.length > 0) {
-      if (hasLiveAccountIdentity) {
-        const byEmail = accountIndex.accounts.find(
-          (a) => a.emailHash === liveAccountKey || a.quotaKey === liveAccountKey,
-        );
-        if (byEmail) sessionAccount = { id: byEmail.id, alias: byEmail.alias, quotaKey: byEmail.quotaKey };
-      } else {
-        if (prevSession?.accountId) {
-          const sticky = accountIndex.accounts.find((a) => a.id === prevSession.accountId);
-          if (sticky) sessionAccount = { id: sticky.id, alias: sticky.alias, quotaKey: sticky.quotaKey };
-        }
-        if (!sessionAccount && prevSession?.accountAlias) {
-          sessionAccount = { id: prevSession.accountId || null, alias: prevSession.accountAlias, quotaKey: null };
-        }
-        if (!sessionAccount && activeAccountState?.activeAccountId) {
-          const activeSlot = accountIndex.accounts.find((a) => a.id === activeAccountState.activeAccountId);
-          if (activeSlot) sessionAccount = { id: activeSlot.id, alias: activeSlot.alias, quotaKey: activeSlot.quotaKey };
-        }
-      }
+    const showUsage = config.show.todayTokens || config.show.weekTokens || config.show.monthTokens ||
+      config.show.totalTokens || config.show.todayCost || config.show.cost;
+    const hasRunningSubagents = countRunningSubagents(payload) > 0;
+    const refreshHistory = showUsage && config.dbTiming && !isUsageSummaryFresh(readUsageSummary(), { now, hasRunningSubagents });
+    const probes = await readProbes({ payload, config, prevSession, hostPid: process.ppid, now, plain, refreshHistory }, env);
+    const { stepTiming, summaryTitle, tabSync, sessionAccount } = probes;
+    const cwd = payload?.workspace?.current_dir || payload?.cwd || null;
+    let git = probes.git;
+    if (git === undefined && config.show.git && cwd && prevSession?.cwd === cwd && prevSession.branch) {
+      git = { branch: prevSession.branch, dirty: prevSession.dirty, added: prevSession.gitAdded, removed: prevSession.gitRemoved };
     }
+    const livePayload = { ...payload };
+    if (probes.quota) livePayload.quota = probes.quota;
+    if (stepTiming?.waitingForInput) livePayload.waiting_for_input = true;
 
-    const syncedQuota = payload?.quota
-      ? syncSharedQuota(payload.quota, {
-          now,
-          accountKey: extractAccountKey(payload, {
-            fallbackAccountKey: sessionAccount?.quotaKey ?? activeAccountState?.activeQuotaKey ?? null,
-          }),
-        })
-      : null;
-    const effectivePayload = syncedQuota && syncedQuota !== payload.quota ? { ...payload, quota: syncedQuota } : payload;
-    const cwd = effectivePayload?.workspace?.current_dir || effectivePayload?.cwd || null;
-    const wantGitStatus = Boolean(config.show.gitDirty || config.show.gitDiff);
-    const canReuseGitStatus = Boolean(
-      wantGitStatus &&
-        prevSession &&
-        prevSession.cwd === cwd &&
-        typeof prevSession.gitCheckedAt === 'number' &&
-        now - prevSession.gitCheckedAt < GIT_DIRTY_CACHE_MS &&
-        (!config.show.gitDiff || (typeof prevSession.gitAdded === 'number' && typeof prevSession.gitRemoved === 'number')),
-    );
-    const git =
-      config.show.git && cwd
-        ? readGitInfo(cwd, {
-            checkDirty: config.show.gitDirty,
-            checkDiff: config.show.gitDiff,
-            cachedDirty: canReuseGitStatus ? Boolean(prevSession.dirty) : null,
-            cachedDiff:
-              canReuseGitStatus && config.show.gitDiff
-                ? { added: prevSession.gitAdded, removed: prevSession.gitRemoved }
-                : null,
-          })
-        : null;
-
-    const hasPayloadTitle = Boolean(sanitizeText(effectivePayload?.conversation_title || ''));
-    const summaryTitle =
-      config.tabTitle && !hasPayloadTitle && config.tabTitleSource !== 'dir' && config.dbTiming !== false
-        ? readConversationSummaryTitle(effectivePayload, {
-            prevDbStamp: prevSession?.summaryDbStamp ?? null,
-            prevTitle: prevSession?.conversationTitle ?? null,
-            prevCheckedAt: prevSession?.summaryTitleCheckedAt ?? null,
-            now,
-            recheckIntervalMs: 15_000,
-          })
-        : null;
-    const { conversationTitle, customTitle } = resolveSessionTitles(effectivePayload, prevSession, {
-      dbTitle: summaryTitle?.title ?? null,
-    });
-    const stepTiming = config.dbTiming
-      ? await readLatestStepTiming(effectivePayload, {
-          prevDbStamp: prevSession?.dbStamp ?? null,
-          prevWaitingForInput: Boolean(prevSession?.dbWaitingForInput),
-        })
-      : null;
-
-    // During ask_question prompts, AGY keeps agent_state="working" while steps.status=9 in local DB.
-    const dbWaitingNow = Boolean(stepTiming?.waitingForInput);
-    const dbWaitingPrev = Boolean(prevSession?.dbWaitingForInput);
-    const livePayload =
-      dbWaitingNow && effectivePayload.waiting_for_input !== true
-        ? { ...effectivePayload, waiting_for_input: true }
-        : effectivePayload;
-
-    const activity = classifyAgentActivity(livePayload);
-
-    // Keep terminal tab title locked in real time with live agent state:
-    // even when AGY's native `settings.json.title` hook is active, AGY can lag or skip
-    // invoking `title` on fast idle <-> working / tool / waiting transitions. Push a
-    // fast cached-TTY OSC update whenever live state or title drifts from the last emitted title.
-    let tabSync = null;
-    const sessionIdForTitle = deriveSessionId(effectivePayload);
-    if (!plain && config.tabTitle) {
-      const liveTitlePayload =
-        conversationTitle && !hasPayloadTitle
-          ? { ...livePayload, conversation_title: conversationTitle }
-          : livePayload;
-      const nativeMarker = readNativeTitleMarker(sessionIdForTitle);
-      const nativeActive = isNativeTitleActive(sessionIdForTitle, { now, hostPid: process.ppid, marker: nativeMarker });
-      const newlyDiscoveredDbTitle = Boolean(!hasPayloadTitle && !prevSession?.conversationTitle && conversationTitle && !customTitle);
-      const desiredTitle = buildTabTitle(liveTitlePayload, { config, git, customTitle });
-      if (
-        shouldForceStatuslineTabSync({
-          nativeActive,
-          nativeMarker,
-          prevSession,
-          nextActivity: activity,
-          desiredTitle,
-          newlyDiscoveredDbTitle,
-          dbWaitingChanged: dbWaitingNow !== dbWaitingPrev,
-        })
-      ) {
-        tabSync = syncTabTitle(liveTitlePayload, {
-          config,
-          git,
-          customTitle,
-          prevTabTitle: prevSession?.lastTabTitle || null,
-          prevTabHostPid: prevSession?.lastTabHostPid ?? null,
-          prevTabTty: prevSession?.lastTabTty || null,
-          hostPidHint: process.ppid,
-          force: nativeActive,
-          resolveOpts: { env },
-        });
-        if (nativeActive && tabSync?.written && tabSync.title) {
-          touchNativeTitleMarker(sessionIdForTitle, { now, hostPid: process.ppid, title: tabSync.title });
-        }
-      }
-    }
-
+    // Read current counters at commit time, since another tick may have finished during the probes.
     const telemetry = recordTelemetry(livePayload, {
       now,
       git,
       stepTiming,
       summaryTitle,
-      prevSession,
       tabSync,
       sessionAccount,
       cacheTtlSec: config.cacheTtlSec,
       enableLedger: config.ledger,
     });
     let usageSummary = null;
-    if (
-      config.show.todayTokens ||
-      config.show.weekTokens ||
-      config.show.monthTokens ||
-      config.show.totalTokens ||
-      config.show.todayCost ||
-      config.show.cost
-    ) {
+    if (showUsage) {
+      // A worker may have finished a full scan during this tick. Don't add the same turn to its snapshot.
+      const useDeltas = !refreshHistory || probes.historyAvailable === false;
       usageSummary = await getOrRefreshUsageSummary({
         now,
         sessionId: telemetry.sessionId,
-        deltaTokens: telemetry.turnTokensDelta || 0,
-        deltaCostUsd: telemetry.turnCostDeltaUsd || 0,
-        hasRunningSubagents: activity.runningSubagents > 0,
+        deltaTokens: useDeltas ? telemetry.turnTokensDelta : 0,
+        deltaCostUsd: useDeltas ? telemetry.turnCostDeltaUsd : 0,
+        hasRunningSubagents,
         allowScan: config.dbTiming,
-        requestRefresh: requestHistoryRefresh,
+        // If the probe timed out, keep the last complete snapshot and retry on the next tick.
+        requestRefresh: () => probes.historyAvailable !== false,
       });
     }
 
@@ -206,35 +108,16 @@ export async function runStatusline({ stdin = process.stdin, stdout = process.st
         ? { ...telemetry, sessionCostUsd: effectiveSessionCostUsd }
         : telemetry;
 
-    if (config.pricingAutoSync) {
-      maybeTriggerBackgroundPricingSync({ enabled: true, now, env });
-    }
-
-    const effectiveAccountId = hasLiveAccountIdentity
-      ? sessionAccount?.id || null
-      : sessionAccount?.id || activeAccountState?.activeAccountId || null;
-    const swapHint =
-      config.swapHint !== false && effectiveAccountId
-        ? computeSwapHint({
-            payload: livePayload,
-            activeAccountId: effectiveAccountId,
-            now,
-          })
-        : null;
-
-    const visibleSessionAccount = accountIndex.accounts.length >= 2 ? sessionAccount : null;
-
     const rendered = renderStatusline(livePayload, {
-      config,
+      config: config.theme === 'auto' ? { ...config, theme: probes.theme ?? 'slate-dark' } : config,
       now,
       color,
       git,
       telemetry: effectiveTelemetry,
       usageSummary,
-      swapHint,
-      sessionAccount: visibleSessionAccount,
+      swapHint: probes.swapHint,
+      sessionAccount: probes.showAccount ? sessionAccount : null,
       env,
-      themeOptions: { env },
     });
     stdout.write(`${rendered}\n`);
   } catch {

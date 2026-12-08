@@ -272,3 +272,22 @@ test('prefers exact DB stepTiming TTFT and streaming decode speed over wall-cloc
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a late probe result cannot roll back session counters or bill a completed turn twice', (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'agy-bar-overlap-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const tick = (now, output, cwd, git) => recordTelemetry({
+    conversation_id: 'overlap', cwd,
+    context_window: { total_output_tokens: output, current_usage: { output_tokens: 10 } },
+  }, { now, baseDir, git });
+
+  tick(1000, 100, '/a', { branch: 'only-in-a', dirty: true, dirtyChecked: true });
+  tick(1300, 140, '/b');
+  tick(1200, 120, '/a');
+  tick(1400, 150, '/b');
+  const [session] = listSessions({ baseDir, now: 1400 });
+  assert.equal(session.totalOut, 150);
+  assert.equal(session.branch, null);
+  assert.equal(session.gitCheckedAt, null);
+  assert.deepEqual(readLedger({ baseDir }).map((turn) => turn.output), [40, 10]);
+});
