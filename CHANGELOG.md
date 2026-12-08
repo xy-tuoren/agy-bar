@@ -2,6 +2,12 @@
 
 All notable changes to **agy-bar** are documented here.
 
+## [1.5.7] - 2026-12-07
+
+### Fixed
+- Give statusline lookups for SQLite, Git and shared quota a combined 500 ms budget. During a slow build the hook renders the current context and quota with the available session data, and retries optional lookups on the next tick.
+- Refresh full conversation history in the background so a large or cold SQLite history cannot block the statusline. Keep the last complete usage totals visible during refresh and reuse model pricing across each batch.
+
 ## [1.5.6] - 2026-12-06
 
 ### Improved

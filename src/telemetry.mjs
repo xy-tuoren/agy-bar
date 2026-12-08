@@ -196,6 +196,8 @@ export function recordTelemetry(
   const sDir = sessionsDir(baseDir);
   const sFile = join(sDir, `${sessionId}.json`);
   const prev = prevSession !== undefined ? prevSession : readSessionFile(sFile);
+  // Another tick can finish while this one waits for optional probes. Ignore future-dated state after a clock reset.
+  const superseded = prev?.updatedAt > now && prev.updatedAt <= Date.now();
 
   const ctx = p.context_window || {};
   const usage = ctx.current_usage && typeof ctx.current_usage === 'object' ? ctx.current_usage : null;
@@ -299,7 +301,7 @@ export function recordTelemetry(
   let turnTokensDelta = 0;
   let turnCostDeltaUsd = 0;
 
-  if (outDelta > 0) {
+  if (outDelta > 0 && !superseded) {
     sessionTurns += 1;
 
     // Fallback stdin-based TTFT when DB timing is unavailable.
@@ -393,6 +395,7 @@ export function recordTelemetry(
     isMainBusy && turnStartedAt !== null && now >= turnStartedAt ? Math.floor((now - turnStartedAt) / 1000) : null;
 
   const cwd = p.workspace?.current_dir || p.cwd || prev?.cwd || null;
+  const previousGit = prev?.cwd === cwd ? prev : null;
   const cacheTtlMs = Math.max(30, cacheTtlSec) * 1000;
   const cacheRemainingSec =
     lastActivityAt !== null ? Math.max(0, Math.round((cacheTtlMs - (now - lastActivityAt)) / 1000)) : null;
@@ -423,11 +426,11 @@ export function recordTelemetry(
     accountAlias: sessionAccount?.alias || prev?.accountAlias || null,
     cwd,
     workspaceName: cwd ? basename(cwd) : prev?.workspaceName || null,
-    branch: git?.branch || prev?.branch || null,
-    dirty: typeof git?.dirty === 'boolean' ? git.dirty : Boolean(prev?.dirty),
-    gitAdded: typeof git?.added === 'number' ? git.added : prev?.gitAdded ?? null,
-    gitRemoved: typeof git?.removed === 'number' ? git.removed : prev?.gitRemoved ?? null,
-    gitCheckedAt: git?.dirtyChecked ? now : prev?.gitCheckedAt ?? null,
+    branch: git?.branch || previousGit?.branch || null,
+    dirty: typeof git?.dirty === 'boolean' ? git.dirty : Boolean(previousGit?.dirty),
+    gitAdded: typeof git?.added === 'number' ? git.added : previousGit?.gitAdded ?? null,
+    gitRemoved: typeof git?.removed === 'number' ? git.removed : previousGit?.gitRemoved ?? null,
+    gitCheckedAt: git?.dirtyChecked ? now : previousGit?.gitCheckedAt ?? null,
     dbStamp: stepTiming?.dbStamp ?? prev?.dbStamp ?? null,
     dbWaitingForInput:
       typeof stepTiming?.waitingForInput === 'boolean'
@@ -472,10 +475,12 @@ export function recordTelemetry(
     quota: pickQuotaSnapshot(p.quota) || prev?.quota || null,
   };
 
-  try {
-    writeFileAtomic(sFile, JSON.stringify(nextState) + '\n');
-  } catch {
-    // Ignore write failures silently.
+  if (!superseded) {
+    try {
+      writeFileAtomic(sFile, JSON.stringify(nextState) + '\n');
+    } catch {
+      // Ignore write failures silently.
+    }
   }
 
   return {
