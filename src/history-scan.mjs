@@ -8,25 +8,134 @@ import { createCostEstimator } from './pricing.mjs';
 import { decodePbFields, getDbVersionStamp, parseStepTimingMetadata } from './step-timing.mjs';
 
 const MODEL_ENUM_MAP = Object.freeze({
-  1535: 'Gemini 4 Neon',
-  1530: 'Gemini 4 Hydrogen',
-  1427: 'Gemini 4 Carbon',
+  1535: 'Gemini 4 Neon',     // XHigh
+  1532: 'Gemini 4 Neon',     // High
+  1530: 'Gemini 4 Hydrogen', // High (tiered)
+  1527: 'Gemini 4 Hydrogen', // Low
+  1525: 'Gemini 4 Hydrogen', // High
+  1437: 'Gemini 4 Carbon',   // Medium
+  1427: 'Gemini 4 Carbon',   // High
   1417: 'Gemini 4 Argon',
+  1402: 'Claude Opus 5.5',   // High
+  1401: 'Claude Opus 5.5',   // Medium
   1318: 'Gemini 3.8 Flash',
   1319: 'Gemini 3.8 Flash',
 });
 
 const CACHE_SCHEMA_VERSION = 2;
 const ROW_BATCH_SIZE = 256;
+const UNRESOLVED_MODEL_RE = /^Model #(\d+)$/;
+const EFFORT_SUFFIX_RE = /\s*\((?:low|medium|high|xhigh|max|latest)\)\s*$/i;
+const UPPERCASE_MODEL_TOKENS = new Set(['gpt', 'oss', 'ai']);
 
-export function resolveModelEnum(enumId) {
+export function extractUnresolvedEnumId(modelName) {
+  if (typeof modelName !== 'string') return null;
+  const match = UNRESOLVED_MODEL_RE.exec(modelName.trim());
+  if (!match) return null;
+  const id = Number(match[1]);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+export function formatModelIdToName(rawModelId) {
+  const raw = typeof rawModelId === 'string' ? rawModelId.trim() : '';
+  if (!raw || raw.length > 160 || /[\x00-\x1f\x7f]/.test(raw) || /^MODEL_PLACEHOLDER_/i.test(raw)) {
+    return null;
+  }
+  let cleaned = raw.replace(/^(?:google|gemini-api|anthropic|vertex_ai)\//i, '').trim();
+  let prev;
+  do {
+    prev = cleaned;
+    cleaned = cleaned
+      .replace(/-(?:tiered-(?:low|medium|high|xhigh|max)|low|medium|high|xhigh|max|trial|preview|latest|exp|n)$/i, '')
+      .replace(/-20\d{6}$/i, '');
+  } while (cleaned !== prev);
+  // Merge hyphenated version pairs like claude-opus-5-5 -> claude-opus-5.5.
+  cleaned = cleaned.replace(/(^|-)(\d+)-(\d+)(?=-|$)/g, '$1$2.$3');
+  const parts = cleaned.split(/[-_\s]+/).filter(Boolean);
+  if (parts.length === 0) return null;
+  return parts
+    .map((tok) => {
+      const lower = tok.toLowerCase();
+      if (/^\d/.test(tok)) return tok;
+      if (UPPERCASE_MODEL_TOKENS.has(lower)) return lower.toUpperCase();
+      return lower[0].toUpperCase() + lower.slice(1);
+    })
+    .join(' ');
+}
+
+export function normalizeDiscoveredModelName(displayName, modelId = null) {
+  if (typeof displayName === 'string') {
+    const cleaned = displayName.trim().replace(EFFORT_SUFFIX_RE, '').trim();
+    if (
+      cleaned &&
+      cleaned.length <= 160 &&
+      !/[\x00-\x1f\x7f]/.test(cleaned) &&
+      !UNRESOLVED_MODEL_RE.test(cleaned) &&
+      cleaned.toLowerCase() !== 'unknown' &&
+      !/^MODEL_PLACEHOLDER_/i.test(cleaned)
+    ) {
+      return cleaned;
+    }
+  }
+  return formatModelIdToName(modelId);
+}
+
+// Extracts ONLY model enum -> display name/model ID from gen_metadata (never reads prompt or chat text).
+export function parseGenMetadataModelEntry(data) {
+  if (!data) return null;
+  try {
+    const top = decodePbFields(data);
+    if (!Buffer.isBuffer(top[1])) return null;
+    const inner = decodePbFields(top[1]);
+    let enumId = typeof inner[3] === 'number' && Number.isSafeInteger(inner[3]) && inner[3] > 0 ? inner[3] : null;
+    if (!enumId && Buffer.isBuffer(inner[4])) {
+      try {
+        const usage = decodePbFields(inner[4]);
+        if (typeof usage[1] === 'number' && Number.isSafeInteger(usage[1]) && usage[1] > 0) enumId = usage[1];
+      } catch {
+        // Ignore malformed nested usage sub-message.
+      }
+    }
+    if (!enumId) return null;
+    const rawDisplay =
+      Buffer.isBuffer(inner[21]) && inner[21].length > 0 && inner[21].length <= 160
+        ? inner[21].toString('utf8')
+        : null;
+    const rawModelId =
+      Buffer.isBuffer(inner[19]) && inner[19].length > 0 && inner[19].length <= 160
+        ? inner[19].toString('utf8')
+        : null;
+    const name = normalizeDiscoveredModelName(rawDisplay, rawModelId);
+    return name ? { enumId, name } : null;
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeLearnedEnums(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    const id = Number(k);
+    if (!Number.isSafeInteger(id) || id <= 0) continue;
+    const name = normalizeDiscoveredModelName(v, null);
+    if (name) out[id] = name;
+  }
+  return out;
+}
+
+export function resolveModelEnum(enumId, learnedEnums = null) {
   if (typeof enumId !== 'number' || !Number.isFinite(enumId)) return 'Unknown';
-  return MODEL_ENUM_MAP[enumId] || `Model #${enumId}`;
+  const learned =
+    learnedEnums && typeof learnedEnums[enumId] === 'string' && learnedEnums[enumId].trim()
+      ? learnedEnums[enumId].trim()
+      : null;
+  return learned || MODEL_ENUM_MAP[enumId] || `Model #${enumId}`;
 }
 
 // Pure parser: extracts ONLY numeric timestamps and token counts from step_type=15 metadata.
 // Never inspects prompt or reply content.
-export function parseStepUsageMetadata(metadata, { session = 'unknown', source = 'cli' } = {}) {
+export function parseStepUsageMetadata(metadata, { session = 'unknown', source = 'cli', modelEnums = null } = {}) {
   if (!metadata) return null;
   try {
     const f = decodePbFields(metadata);
@@ -59,7 +168,7 @@ export function parseStepUsageMetadata(metadata, { session = 'unknown', source =
       ts,
       session: String(session).slice(0, 16),
       source,
-      model: resolveModelEnum(u[1]),
+      model: resolveModelEnum(u[1], modelEnums),
       effort: null,
       input,
       output,
@@ -385,15 +494,19 @@ export async function getOrRefreshUsageSummary({
 
 function loadScanCache(cacheFile) {
   try {
-    if (!existsSync(cacheFile)) return { version: CACHE_SCHEMA_VERSION, files: {} };
+    if (!existsSync(cacheFile)) return { version: CACHE_SCHEMA_VERSION, modelEnums: {}, files: {} };
     const parsed = JSON.parse(readFileSync(cacheFile, 'utf8'));
     if (parsed?.version === CACHE_SCHEMA_VERSION && parsed.files && typeof parsed.files === 'object') {
-      return parsed;
+      return {
+        version: CACHE_SCHEMA_VERSION,
+        modelEnums: sanitizeLearnedEnums(parsed.modelEnums),
+        files: parsed.files,
+      };
     }
   } catch {
     // Ignore corrupted cache and rebuild cleanly.
   }
-  return { version: CACHE_SCHEMA_VERSION, files: {} };
+  return { version: CACHE_SCHEMA_VERSION, modelEnums: {}, files: {} };
 }
 
 function saveScanCache(cacheFile, cache) {
@@ -402,6 +515,175 @@ function saveScanCache(cacheFile, cache) {
   } catch {
     // Ignore write failures silently.
   }
+}
+
+function healEntriesWithEnums(entries, learnedEnums) {
+  let healed = false;
+  let hasUnresolved = false;
+  for (const e of entries || []) {
+    const id = extractUnresolvedEnumId(e?.model);
+    if (id === null) continue;
+    const resolved = resolveModelEnum(id, learnedEnums);
+    if (resolved !== e.model) {
+      e.model = resolved;
+      healed = true;
+    } else {
+      hasUnresolved = true;
+    }
+  }
+  return { healed, hasUnresolved };
+}
+
+function* genMetadataRows(db) {
+  const sql = 'SELECT data FROM gen_metadata';
+  const statement = db.prepare(sql);
+  if (typeof statement.iterate === 'function') {
+    yield* statement.iterate();
+    return;
+  }
+  const paged = db.prepare(`${sql} LIMIT ? OFFSET ?`);
+  for (let offset = 0; ; offset += ROW_BATCH_SIZE) {
+    const rows = paged.all(ROW_BATCH_SIZE, offset);
+    yield* rows;
+    if (rows.length < ROW_BATCH_SIZE) return;
+  }
+}
+
+async function discoverDbModelEnums(db, neededEnums) {
+  const discovered = {};
+  if (!neededEnums || neededEnums.size === 0) return discovered;
+  const remaining = new Set(neededEnums);
+  let rows = 0;
+  try {
+    for (const row of genMetadataRows(db)) {
+      const parsed = parseGenMetadataModelEntry(row?.data);
+      if (parsed) {
+        discovered[parsed.enumId] = parsed.name;
+        remaining.delete(parsed.enumId);
+        if (remaining.size === 0) break;
+      }
+      if (++rows % ROW_BATCH_SIZE === 0) await yieldToEventLoop();
+    }
+  } catch {
+    // Older or synthetic DBs may not have a gen_metadata table; ignore cleanly.
+  }
+  return discovered;
+}
+
+// Fallback correlator when a future AGY schema omits/changes gen_metadata:
+// matches still-unresolved `Model #<id>` entries against statusline telemetry in ledger.jsonl / sessions/*.json.
+export function learnModelEnumsFromLocalTelemetry(entries, { baseDir = configDir(homedir()), learnedEnums = {} } = {}) {
+  const unresolvedBySession = new Map();
+  const sessionEnums = new Map();
+  for (const e of entries || []) {
+    const sid = e?.session ? String(e.session).slice(0, 16) : null;
+    if (!sid) continue;
+    const id = extractUnresolvedEnumId(e.model);
+    if (id !== null) {
+      if (!unresolvedBySession.has(sid)) unresolvedBySession.set(sid, []);
+      unresolvedBySession.get(sid).push({ id, ts: e.ts, output: e.output });
+    }
+    if (!sessionEnums.has(sid)) sessionEnums.set(sid, new Set());
+    sessionEnums.get(sid).add(id !== null ? `enum:${id}` : e.model);
+  }
+  if (unresolvedBySession.size === 0) return {};
+
+  const votes = new Map(); // enumId -> Map(modelName -> count)
+  const addVote = (enumId, modelName, weight = 1) => {
+    const name = normalizeDiscoveredModelName(modelName, null);
+    if (!name) return;
+    if (!votes.has(enumId)) votes.set(enumId, new Map());
+    const counts = votes.get(enumId);
+    counts.set(name, (counts.get(name) || 0) + weight);
+  };
+
+  // 1) Correlate against ledger.jsonl by (session, timestamp +/- 30s, output token match).
+  const ledgerFile = join(baseDir, 'ledger.jsonl');
+  if (existsSync(ledgerFile)) {
+    try {
+      const ledgerBySession = new Map();
+      const lines = readFileSync(ledgerFile, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          const rec = JSON.parse(trimmed);
+          const sid = rec?.session ? String(rec.session).slice(0, 16) : null;
+          if (!sid || !unresolvedBySession.has(sid) || typeof rec.ts !== 'number' || !rec.model) continue;
+          if (!ledgerBySession.has(sid)) ledgerBySession.set(sid, []);
+          ledgerBySession.get(sid).push(rec);
+        } catch {
+          // Skip malformed lines.
+        }
+      }
+
+      for (const [sid, list] of unresolvedBySession.entries()) {
+        const ledgerList = ledgerBySession.get(sid);
+        if (!ledgerList || ledgerList.length === 0) continue;
+        for (const item of list) {
+          let best = null;
+          let bestScore = Infinity;
+          for (const rec of ledgerList) {
+            const diff = Math.abs(rec.ts - item.ts);
+            if (diff > 30_000) continue;
+            const exactOut = typeof rec.output === 'number' && rec.output > 0 && rec.output === item.output;
+            const score = exactOut ? diff : diff + 100_000;
+            if (score < bestScore) {
+              bestScore = score;
+              best = rec;
+            }
+          }
+          if (best) addVote(item.id, best.model, bestScore < 100_000 ? 2 : 1);
+        }
+      }
+    } catch {
+      // Ignore unreadable ledger.
+    }
+  }
+
+  // 2) Fallback to sessions/*.json for single-model sessions still unresolved.
+  const sessDir = join(baseDir, 'sessions');
+  if (existsSync(sessDir)) {
+    try {
+      for (const file of readdirSync(sessDir)) {
+        if (!file.endsWith('.json')) continue;
+        const sid = file.slice(0, 16);
+        if (!unresolvedBySession.has(sid)) continue;
+        // Only infer from session snapshot when every step in that session used the same enum.
+        const distinct = sessionEnums.get(sid);
+        if (!distinct || distinct.size !== 1) continue;
+        const onlyId = unresolvedBySession.get(sid)[0]?.id;
+        if (!onlyId || votes.has(onlyId)) continue;
+        try {
+          const snap = JSON.parse(readFileSync(join(sessDir, file), 'utf8'));
+          if (snap?.model) addVote(onlyId, snap.model, 1);
+        } catch {
+          // Skip malformed session snapshot.
+        }
+      }
+    } catch {
+      // Ignore unreadable sessions dir.
+    }
+  }
+
+  const discovered = {};
+  for (const [enumId, counts] of votes.entries()) {
+    if (learnedEnums[enumId]) continue;
+    let total = 0;
+    let topName = null;
+    let topVotes = 0;
+    for (const [name, c] of counts.entries()) {
+      total += c;
+      if (c > topVotes) {
+        topVotes = c;
+        topName = name;
+      }
+    }
+    if (topName && total > 0 && topVotes / total >= 0.75) {
+      discovered[enumId] = topName;
+    }
+  }
+  return discovered;
 }
 
 export function defaultConversationRoots(home = homedir()) {
@@ -428,18 +710,32 @@ function* usageRows(db) {
   }
 }
 
-async function readDbUsage(DatabaseSync, path, session, source) {
+async function readDbUsage(DatabaseSync, path, session, source, { learnedEnums = null } = {}) {
   const db = new DatabaseSync(path, { readOnly: true });
   try {
     db.exec('BEGIN');
     const entries = [];
+    const unresolvedEnums = new Set();
     let rows = 0;
     for (const row of usageRows(db)) {
-      const entry = parseStepUsageMetadata(row.metadata, { session, source });
-      if (entry) entries.push(entry);
+      const entry = parseStepUsageMetadata(row.metadata, { session, source, modelEnums: learnedEnums });
+      if (entry) {
+        entries.push(entry);
+        const unresolvedId = extractUnresolvedEnumId(entry.model);
+        if (unresolvedId !== null) unresolvedEnums.add(unresolvedId);
+      }
       if (++rows % ROW_BATCH_SIZE === 0) await yieldToEventLoop();
     }
-    return entries;
+
+    let discoveredEnums = {};
+    if (unresolvedEnums.size > 0) {
+      discoveredEnums = await discoverDbModelEnums(db, unresolvedEnums);
+      if (Object.keys(discoveredEnums).length > 0) {
+        const merged = learnedEnums ? Object.assign(learnedEnums, discoveredEnums) : discoveredEnums;
+        healEntriesWithEnums(entries, merged);
+      }
+    }
+    return { entries, discoveredEnums, enumProbed: true };
   } finally {
     db.close(); // Releases the read transaction, including on parse/query failure.
   }
@@ -460,7 +756,9 @@ export async function scanConversationHistory({
   }
 
   const cacheFile = scanCachePath(baseDir);
-  const files = useCache ? loadScanCache(cacheFile).files : {};
+  const loadedCache = useCache ? loadScanCache(cacheFile) : { version: CACHE_SCHEMA_VERSION, modelEnums: {}, files: {} };
+  const files = loadedCache.files;
+  const learnedEnums = loadedCache.modelEnums;
   const listedDirs = new Set();
   const seen = new Set();
   const pending = [];
@@ -468,6 +766,7 @@ export async function scanConversationHistory({
   let scannedDbs = 0;
   let cachedDbs = 0;
   let dirty = false;
+  let enumsExpanded = false;
   let incomplete = false;
 
   // Freeze the work list once per pass. Writes to an active conversation cannot move it ahead of older DBs.
@@ -489,8 +788,15 @@ export async function scanConversationHistory({
       const stamp = getDbVersionStamp(path); // Includes SQLite WAL changes before checkpoint.
       const previous = files[path];
       if (stamp && previous?.stamp === stamp && Array.isArray(previous.entries)) {
-        cachedDbs++;
-        groups.push(previous.entries);
+        const { healed, hasUnresolved } = healEntriesWithEnums(previous.entries, learnedEnums);
+        if (healed) dirty = true;
+        if (hasUnresolved && !previous.enumProbed) {
+          // Legacy cache entry has unresolved `Model #<id>` and has not probed gen_metadata yet.
+          pending.push({ path, stamp, session: name.slice(0, -3), source });
+        } else {
+          cachedDbs++;
+          groups.push(previous.entries);
+        }
       } else {
         pending.push({ path, stamp, session: name.slice(0, -3), source });
       }
@@ -499,10 +805,15 @@ export async function scanConversationHistory({
 
   for (const { path, stamp, session, source } of pending) {
     try {
-      const entries = await readDbUsage(DatabaseSync, path, session, source);
+      const { entries, discoveredEnums, enumProbed } = await readDbUsage(DatabaseSync, path, session, source, {
+        learnedEnums,
+      });
+      if (Object.keys(discoveredEnums).length > 0) {
+        enumsExpanded = true;
+      }
       groups.push(entries);
       if (stamp) {
-        files[path] = { stamp, entries };
+        files[path] = { stamp, entries, enumProbed };
         dirty = true;
       }
       scannedDbs++;
@@ -517,6 +828,25 @@ export async function scanConversationHistory({
     }
   }
 
+  let allEntries = groups.flat();
+
+  // Propagate newly discovered enum mappings to earlier-cached DBs in the same pass.
+  if (enumsExpanded) {
+    const { healed } = healEntriesWithEnums(allEntries, learnedEnums);
+    if (healed) dirty = true;
+  }
+
+  // Layer 3 safety net: if any `Model #<id>` still remains unresolved (e.g. DB lacked gen_metadata),
+  // correlate against statusline ledger.jsonl / sessions/*.json and heal automatically.
+  if (allEntries.some((e) => extractUnresolvedEnumId(e?.model) !== null)) {
+    const fromTelemetry = learnModelEnumsFromLocalTelemetry(allEntries, { baseDir, learnedEnums });
+    if (Object.keys(fromTelemetry).length > 0) {
+      Object.assign(learnedEnums, fromTelemetry);
+      const { healed } = healEntriesWithEnums(allEntries, learnedEnums);
+      if (healed) dirty = true;
+    }
+  }
+
   if (useCache) {
     for (const path of Object.keys(files)) {
       if (listedDirs.has(dirname(path)) && !seen.has(path)) {
@@ -524,7 +854,7 @@ export async function scanConversationHistory({
         dirty = true;
       }
     }
-    if (dirty) saveScanCache(cacheFile, { version: CACHE_SCHEMA_VERSION, files });
+    if (dirty) saveScanCache(cacheFile, { version: CACHE_SCHEMA_VERSION, modelEnums: learnedEnums, files });
   }
-  return { supported: true, entries: groups.flat(), scannedDbs, cachedDbs, incomplete };
+  return { supported: true, entries: allEntries, scannedDbs, cachedDbs, incomplete };
 }

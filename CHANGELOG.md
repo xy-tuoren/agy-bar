@@ -2,6 +2,14 @@
 
 All notable changes to **agy-bar** are documented here.
 
+## [1.5.8] - 2026-12-18
+
+### Fixed & Improved
+- **Dynamic Model Enum Discovery, Pricing Recovery & Self-Healing Scan Cache (`src/history-scan.mjs`)**:
+  - Fixed `agy-bar stats` / `/stats` showing unresolved `Model #<id>` (e.g. `Model #1532`, `Model #1437`, `Model #1402`, `Model #1401`, `Model #1527`) with `Est. n/a` even after `agy-bar pricing sync --force` when Antigravity assigns distinct enum IDs to effort tiers (such as Pro `High`/`Medium`), Claude models, or newly released models.
+  - Expanded built-in `MODEL_ENUM_MAP` with newly verified IDs (`1532`, `1527`, `1525`, `1437`, `1402`, `1401`) and added **automatic on-demand enum discovery** from each conversation DB's `gen_metadata` table (`f[1].3 -> f[1].21 / f[1].19`), with a secondary `ledger.jsonl` / `sessions/` telemetry correlation fallback so future models are recognized and priced automatically without requiring an `agy-bar` update.
+  - Persisted learned `modelEnums` inside `scan-cache.json` and added automatic in-place self-healing for existing cached `Model #<id>` entries (upgrading known IDs with zero SQLite I/O and selectively probing `gen_metadata` at most once per DB for still-unknown IDs — no manual cache deletion needed).
+
 ## [1.5.7] - 2026-12-07
 
 ### Fixed

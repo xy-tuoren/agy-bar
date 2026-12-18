@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
   computeUsageSummary,
+  formatModelIdToName,
   getOrRefreshUsageSummary,
+  learnModelEnumsFromLocalTelemetry,
+  normalizeDiscoveredModelName,
+  parseGenMetadataModelEntry,
   parseStepUsageMetadata,
   readConversationParentMap,
   readUsageSummary,
@@ -41,12 +45,58 @@ function pbTimestamp(sec, nanos = 0) {
   return Buffer.concat([pbVarint(1, sec), pbVarint(2, nanos)]);
 }
 
-test('resolveModelEnum maps known Antigravity model IDs and falls back cleanly', () => {
+test('resolveModelEnum maps known Antigravity model IDs, learned overrides, and falls back cleanly', () => {
   assert.equal(resolveModelEnum(1535), 'Gemini 4 Neon');
+  assert.equal(resolveModelEnum(1532), 'Gemini 4 Neon');
   assert.equal(resolveModelEnum(1530), 'Gemini 4 Hydrogen');
+  assert.equal(resolveModelEnum(1527), 'Gemini 4 Hydrogen');
+  assert.equal(resolveModelEnum(1525), 'Gemini 4 Hydrogen');
+  assert.equal(resolveModelEnum(1437), 'Gemini 4 Carbon');
   assert.equal(resolveModelEnum(1427), 'Gemini 4 Carbon');
   assert.equal(resolveModelEnum(1417), 'Gemini 4 Argon');
+  assert.equal(resolveModelEnum(1402), 'Claude Opus 5.5');
+  assert.equal(resolveModelEnum(1401), 'Claude Opus 5.5');
+  assert.equal(resolveModelEnum(1318), 'Gemini 3.8 Flash');
   assert.equal(resolveModelEnum(9999), 'Model #9999');
+  assert.equal(resolveModelEnum(9999, { 9999: 'Gemini 5 Pro' }), 'Gemini 5 Pro');
+  assert.equal(resolveModelEnum(1532, { 1532: 'Custom Override' }), 'Custom Override');
+});
+
+test('formatModelIdToName, normalizeDiscoveredModelName, and parseGenMetadataModelEntry decode AGY model metadata', () => {
+  assert.equal(formatModelIdToName('gemini-3.8-flash-n'), 'Gemini 3.8 Flash');
+  assert.equal(formatModelIdToName('gemini-4-argon-trial'), 'Gemini 4 Argon');
+  assert.equal(formatModelIdToName('gemini-4-hydrogen-tiered-high'), 'Gemini 4 Hydrogen');
+  assert.equal(formatModelIdToName('gemini-3.5-flash-lite'), 'Gemini 3.5 Flash Lite');
+  assert.equal(formatModelIdToName('claude-opus-5-5'), 'Claude Opus 5.5');
+  assert.equal(formatModelIdToName('claude-sonnet-4-6-20260501'), 'Claude Sonnet 4.6');
+  assert.equal(formatModelIdToName('gpt-oss-120b'), 'GPT OSS 120b');
+  assert.equal(formatModelIdToName('MODEL_PLACEHOLDER_M532'), null);
+
+  assert.equal(normalizeDiscoveredModelName('Gemini 4 Neon (High)', 'gemini-4-neon'), 'Gemini 4 Neon');
+  assert.equal(normalizeDiscoveredModelName('Claude Opus 5.5 (Medium)', null), 'Claude Opus 5.5');
+  assert.equal(normalizeDiscoveredModelName(null, 'gemini-3.8-flash-n'), 'Gemini 3.8 Flash');
+  assert.equal(normalizeDiscoveredModelName('Model #1532', 'gemini-4-neon'), 'Gemini 4 Neon');
+
+  const genWithDisplay = pbBytes(
+    1,
+    Buffer.concat([
+      pbVarint(3, 1777),
+      pbBytes(19, Buffer.from('gemini-5-pro-high')),
+      pbBytes(21, Buffer.from('Gemini 5 Pro (High)')),
+    ]),
+  );
+  assert.deepEqual(parseGenMetadataModelEntry(genWithDisplay), { enumId: 1777, name: 'Gemini 5 Pro' });
+
+  // Falls back to nested usage enum (field 4.1) and modelId (field 19) when displayName is absent.
+  const genWithIdOnly = pbBytes(
+    1,
+    Buffer.concat([
+      pbBytes(4, pbVarint(1, 1778)),
+      pbBytes(19, Buffer.from('claude-sonnet-5-0')),
+    ]),
+  );
+  assert.deepEqual(parseGenMetadataModelEntry(genWithIdOnly), { enumId: 1778, name: 'Claude Sonnet 5.0' });
+  assert.equal(parseGenMetadataModelEntry(Buffer.from([0xff, 0xff])), null);
 });
 
 test('parseStepUsageMetadata extracts model, token counts, thinking tokens, TTFT, and decode speed', () => {
@@ -354,4 +404,156 @@ test('computeUsageSummary uses the local day including its start and excluding t
   const summary = computeUsageSummary(entries, { now, useLocalSources: false });
   assert.equal(summary.todayTokens, 500);
   assert.equal(summary.totalTokens, 1000);
+});
+
+test('scanConversationHistory auto-discovers unknown future model enums from gen_metadata, heals legacy scan-cache, and falls back to ledger/sessions', async (t) => {
+  let DatabaseSync;
+  try {
+    ({ DatabaseSync } = await import('node:sqlite'));
+  } catch {
+    t.skip('SQLite unavailable on this Node version');
+    return;
+  }
+
+  const home = mkdtempSync(join(tmpdir(), 'agy-bar-enum-learn-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const baseDir = join(home, '.gemini', 'config', 'agy-bar');
+  const convDir = join(home, '.gemini', 'antigravity-cli', 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  mkdirSync(baseDir, { recursive: true });
+
+  const nowSec = Math.floor(Date.now() / 1000) - 10;
+  const tsBuf = pbTimestamp(nowSec);
+  const stepMeta = (enumId, input = 100_000, output = 2000) =>
+    Buffer.concat([
+      pbBytes(1, tsBuf),
+      pbBytes(8, tsBuf),
+      pbBytes(9, Buffer.concat([pbVarint(1, enumId), pbVarint(2, input), pbVarint(3, output)])),
+    ]);
+
+  // DB 1: future model enum #1777 with gen_metadata displayName ("Gemini 5 Pro (High)")
+  const db1Path = join(convDir, 'conv-future-1111-2222.db');
+  {
+    const db = new DatabaseSync(db1Path);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER, data BLOB);');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(stepMeta(1777, 1_000_000, 1000));
+    db.prepare('INSERT INTO gen_metadata VALUES (0, ?)').run(
+      pbBytes(1, Buffer.concat([pbVarint(3, 1777), pbBytes(19, Buffer.from('gemini-5-pro')), pbBytes(21, Buffer.from('Gemini 5 Pro (High)'))])),
+    );
+    db.close();
+  }
+
+  // DB 2: same future enum #1777 WITHOUT gen_metadata table (should inherit learned mapping from DB 1!)
+  const db2Path = join(convDir, 'conv-subagent-3333.db');
+  {
+    const db = new DatabaseSync(db2Path);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB);');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(stepMeta(1777, 500_000, 500));
+    db.close();
+  }
+
+  // DB 3: built-in enum #1532, pre-seeded in a legacy v2 scan-cache as stale "Model #1532" (should heal in-memory with 0 rescans!)
+  const db3Path = join(convDir, 'conv-legacy-1532.db');
+  {
+    const db = new DatabaseSync(db3Path);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB);');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(stepMeta(1532, 200_000, 400));
+    db.close();
+  }
+
+  // DB 4: unknown enum #1888 with gen_metadata, pre-seeded in legacy cache as stale "Model #1888" (without enumProbed)
+  const db4Path = join(convDir, 'conv-legacy-1888.db');
+  {
+    const db = new DatabaseSync(db4Path);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB); CREATE TABLE gen_metadata (idx INTEGER, data BLOB);');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(stepMeta(1888, 300_000, 600));
+    db.prepare('INSERT INTO gen_metadata VALUES (0, ?)').run(
+      pbBytes(1, Buffer.concat([pbVarint(3, 1888), pbBytes(19, Buffer.from('claude-sonnet-5-0'))])),
+    );
+    db.close();
+  }
+
+  // DB 5: unknown enum #1999 with NO gen_metadata — resolved via Layer 3 ledger.jsonl correlation!
+  const db5Path = join(convDir, 'conv-ledger-1999.db');
+  {
+    const db = new DatabaseSync(db5Path);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB);');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(stepMeta(1999, 400_000, 777));
+    db.close();
+  }
+  writeFileSync(
+    join(baseDir, 'ledger.jsonl'),
+    JSON.stringify({ ts: nowSec * 1000 + 500, session: 'conv-ledger-1999', model: 'Claude Opus 6 (High)', output: 777 }) + '\n',
+    'utf8',
+  );
+
+  // DB 6: unknown enum #1998 with NO gen_metadata and NO ledger — resolved via Layer 3 sessions/*.json!
+  const db6Path = join(convDir, 'conv-sess-199800.db');
+  {
+    const db = new DatabaseSync(db6Path);
+    db.exec('CREATE TABLE steps (step_type INTEGER, status INTEGER, metadata BLOB);');
+    db.prepare('INSERT INTO steps VALUES (15, 3, ?)').run(stepMeta(1998, 250_000, 333));
+    db.close();
+  }
+  const sessDir = join(baseDir, 'sessions');
+  mkdirSync(sessDir, { recursive: true });
+  writeFileSync(
+    join(sessDir, 'conv-sess-199800.json'),
+    JSON.stringify({ sessionId: 'conv-sess-199800', model: 'Gemini 5 Flash (Low)', updatedAt: nowSec * 1000 }),
+    'utf8',
+  );
+
+  // Pre-seed legacy scan-cache.json for db3 (#1532) and db4 (#1888) without enumProbed or modelEnums.
+  const { getDbVersionStamp } = await import('../src/step-timing.mjs');
+  writeFileSync(
+    scanCachePath(baseDir),
+    JSON.stringify({
+      version: 2,
+      files: {
+        [db3Path]: {
+          stamp: getDbVersionStamp(db3Path),
+          entries: [{ ts: nowSec * 1000, session: 'conv-legacy-1532', source: 'cli', model: 'Model #1532', input: 200_000, output: 400, cacheRead: 0 }],
+        },
+        [db4Path]: {
+          stamp: getDbVersionStamp(db4Path),
+          entries: [{ ts: nowSec * 1000, session: 'conv-legacy-1888', source: 'cli', model: 'Model #1888', input: 300_000, output: 600, cacheRead: 0 }],
+        },
+      },
+    }),
+    'utf8',
+  );
+
+  const first = await scanConversationHistory({ home, baseDir });
+  assert.equal(first.supported, true);
+  assert.equal(first.incomplete, false);
+  // db3 healed purely in memory (cachedDbs === 1); db1, db2, db4 (legacy unresolved), db5, db6 scanned (scannedDbs === 5).
+  assert.equal(first.cachedDbs, 1);
+  assert.equal(first.scannedDbs, 5);
+
+  const bySession = Object.fromEntries(first.entries.map((e) => [e.session, e.model]));
+  assert.equal(bySession['conv-future-1111'], 'Gemini 5 Pro');
+  assert.equal(bySession['conv-subagent-33'], 'Gemini 5 Pro');
+  assert.equal(bySession['conv-legacy-1532'], 'Gemini 4 Neon');
+  assert.equal(bySession['conv-legacy-1888'], 'Claude Sonnet 5.0');
+  assert.equal(bySession['conv-ledger-1999'], 'Claude Opus 6');
+  assert.equal(bySession['conv-sess-199800'], 'Gemini 5 Flash');
+
+  // Verify pricing now succeeds for all resolved models!
+  const summary = computeUsageSummary(first.entries, { now: nowSec * 1000 + 1000, useLocalSources: false });
+  assert.ok(summary.todayCostUsd > 0, 'resolved models must produce non-zero cost estimate');
+
+  // Persisted scan-cache.json includes learned modelEnums and second call hits 100% cache (0 SQLite scans).
+  const savedCache = JSON.parse(readFileSync(scanCachePath(baseDir), 'utf8'));
+  assert.equal(savedCache.modelEnums['1777'], 'Gemini 5 Pro');
+  assert.equal(savedCache.modelEnums['1888'], 'Claude Sonnet 5.0');
+  assert.equal(savedCache.modelEnums['1999'], 'Claude Opus 6');
+  assert.equal(savedCache.modelEnums['1998'], 'Gemini 5 Flash');
+
+  const second = await scanConversationHistory({ home, baseDir });
+  assert.equal(second.scannedDbs, 0);
+  assert.equal(second.cachedDbs, 6);
+
+  // Direct unit check on learnModelEnumsFromLocalTelemetry ignoring ambiguous votes (<75%).
+  const ambig = learnModelEnumsFromLocalTelemetry([], { baseDir });
+  assert.deepEqual(ambig, {});
 });
