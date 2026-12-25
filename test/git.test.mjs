@@ -85,8 +85,10 @@ test('parses numstat/porcelain outputs and counts real tracked + untracked diff 
     git(['add', 'app.js']);
     git(['commit', '-m', 'init']);
 
-    // Clean repo: +0 -0
-    const clean = readGitInfo(repo, { checkDirty: true, checkDiff: true });
+    // Exercise real Git output here. The statusline latency tests cover slow
+    // processes separately, and Git for Windows can take longer to start on CI.
+    const inspect = () => readGitInfo(repo, { checkDirty: true, checkDiff: true, timeoutMs: 3000 });
+    const clean = inspect();
     assert.equal(clean.dirty, false);
     assert.equal(clean.added, 0);
     assert.equal(clean.removed, 0);
@@ -98,7 +100,7 @@ test('parses numstat/porcelain outputs and counts real tracked + untracked diff 
     assert.equal(countTextFileLines(join(repo, 'extra.txt')), 3);
     assert.equal(countTextFileLines(join(repo, 'blob.bin')), 0);
 
-    const dirty = readGitInfo(repo, { checkDirty: true, checkDiff: true });
+    const dirty = inspect();
     assert.equal(dirty.branch, 'main');
     assert.equal(dirty.dirty, true);
     assert.equal(dirty.added, 5); // 2 tracked + 3 untracked
@@ -115,6 +117,7 @@ test('parses numstat/porcelain outputs and counts real tracked + untracked diff 
     assert.equal(cached.added, 99);
     assert.equal(cached.removed, 7);
   } finally {
-    rmSync(repo, { recursive: true, force: true });
+    // Windows may briefly retain a handle to the temporary worktree.
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
