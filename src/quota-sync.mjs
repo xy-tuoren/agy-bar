@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { configDir } from './config.mjs';
@@ -13,6 +13,8 @@ export const CLOCK_SKEW_TOLERANCE_MS = 5_000;
 export const MAX_CACHE_AGE_MS = 6 * 60 * 60 * 1000;
 export const MAX_ACCOUNT_QUOTA_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const FRACTION_EPSILON = 1e-6;
+// Separate windows can receive the same update a few ticks apart.
+const PROPAGATION_GRACE_MS = 60_000;
 
 const WEEKLY_SIBLING_BUCKET = Object.freeze({
   'gemini-5h': 'gemini-weekly',
@@ -108,17 +110,47 @@ export function normalizeQuotaBucket(raw, observedAt = Date.now()) {
   };
 }
 
-export function pickFresherBucket(incoming, cached, now = Date.now()) {
+function balanceDelta(incoming, cached) {
+  if (incoming.remaining_fraction !== null && cached.remaining_fraction !== null) {
+    const diff = incoming.remaining_fraction - cached.remaining_fraction;
+    return Math.abs(diff) <= FRACTION_EPSILON ? 0 : diff;
+  }
+  if (incoming.remaining_amount !== null && cached.remaining_amount !== null) {
+    return incoming.remaining_amount - cached.remaining_amount;
+  }
+  return null;
+}
+
+export function pickFresherBucket(incoming, cached, now = Date.now(), previous = null) {
   if (!incoming && !cached) return { bucket: null, source: 'none', changedCache: false };
   if (!incoming) return { bucket: cached, source: 'cached', changedCache: false };
   if (!cached) return { bucket: incoming, source: 'incoming', changedCache: true };
 
-  if (now - cached.observedAt > MAX_CACHE_AGE_MS || cached.observedAt - now > CLOCK_SKEW_TOLERANCE_MS) {
+  if (cached.observedAt - now > CLOCK_SKEW_TOLERANCE_MS) {
     return { bucket: incoming, source: 'incoming', changedCache: true };
   }
 
   const inTs = incoming.reset_ts;
   const caTs = cached.reset_ts;
+  const diff = balanceDelta(incoming, cached);
+  const ageDelta = incoming.observedAt - cached.observedAt;
+  // AGY replays the last quota on UI events, even while the countdown advances.
+  // Compare with this session's original input, never its merged display value.
+  const replay = previous && balanceDelta(incoming, previous) === 0 &&
+    (previous.reset_ts === inTs ||
+      (previous.reset_ts > now && inTs > now && Math.abs(previous.reset_ts - inTs) <= ACTIVE_WINDOW_TOLERANCE_MS));
+  // After a long idle period keep a still-active week only against a known
+  // replay. A changed live reading still supersedes an aged cache immediately.
+  if (now - cached.observedAt > MAX_CACHE_AGE_MS && !(replay && caTs > now && diff)) {
+    return { bucket: incoming, source: 'incoming', changedCache: true };
+  }
+  if (inTs === caTs && diff === 0) {
+    return { bucket: incoming, source: 'incoming', changedCache: false };
+  }
+  // A new terminal's first reading may have lost a close race with another
+  // terminal. Reconsider it once, but only if no newer usage has since arrived.
+  const confirmed = diff > 0 && previous?.observedAt > cached.observedAt && ageDelta > PROPAGATION_GRACE_MS;
+  if (replay && !confirmed) return { bucket: cached, source: 'cached', changedCache: false };
 
   // Case 1 & 2: Both buckets carry real reset timestamps.
   if (inTs !== null && caTs !== null) {
@@ -142,40 +174,23 @@ export function pickFresherBucket(incoming, cached, now = Date.now()) {
       return { bucket: incoming, source: 'incoming', changedCache: true };
     }
 
-    // Same window: remaining quota is monotonically non-increasing until reset_time changes.
-    if (incoming.remaining_fraction !== null && cached.remaining_fraction !== null) {
-      if (cached.remaining_fraction < incoming.remaining_fraction - FRACTION_EPSILON) {
-        return { bucket: cached, source: 'cached', changedCache: false };
-      }
-      if (incoming.remaining_fraction < cached.remaining_fraction - FRACTION_EPSILON) {
-        return { bucket: incoming, source: 'incoming', changedCache: true };
-      }
-      return { bucket: incoming, source: 'incoming', changedCache: false };
-    }
-
-    if (incoming.remaining_amount !== null && cached.remaining_amount !== null) {
-      if (cached.remaining_amount < incoming.remaining_amount) {
-        return { bucket: cached, source: 'cached', changedCache: false };
-      }
-      if (incoming.remaining_amount < cached.remaining_amount) {
-        return { bucket: incoming, source: 'incoming', changedCache: true };
-      }
-      return { bucket: incoming, source: 'incoming', changedCache: false };
-    }
-
-    return { bucket: incoming, source: 'incoming', changedCache: false };
+    // The provider can replenish quota without advancing reset_time. For close
+    // observations from different terminals, still prefer evidence of consumption.
+    if (!diff) return { bucket: incoming, source: 'incoming', changedCache: false };
+    const preferNewer = (inTs === caTs || bothActive) && (previous || Math.abs(ageDelta) > PROPAGATION_GRACE_MS);
+    return (preferNewer ? ageDelta >= 0 : diff < 0)
+      ? { bucket: incoming, source: 'incoming', changedCache: true }
+      : { bucket: cached, source: 'cached', changedCache: false };
   }
 
   // Case 3a: Incoming is an unused/sentinel bucket (e.g. 100%, 1970-01-01) while cache has a real window.
   if (inTs === null && caTs !== null) {
     const inFull = incoming.remaining_fraction !== null && incoming.remaining_fraction >= 0.999;
-    if (caTs > now && inFull && (cached.remaining_fraction === null || cached.remaining_fraction < 0.999)) {
+    if (caTs > now && inFull && !previous && ageDelta <= PROPAGATION_GRACE_MS &&
+        (cached.remaining_fraction === null || cached.remaining_fraction < 0.999)) {
       return { bucket: cached, source: 'cached', changedCache: false };
     }
-    if (caTs <= now && inFull) {
-      return { bucket: incoming, source: 'incoming', changedCache: true };
-    }
-    return { bucket: incoming, source: 'incoming', changedCache: false };
+    return { bucket: incoming, source: 'incoming', changedCache: true };
   }
 
   // Case 3b: Incoming has a real window while cache is an unused/sentinel bucket.
@@ -191,7 +206,7 @@ export function pickFresherBucket(incoming, cached, now = Date.now()) {
   }
 
   // Case 4: Neither has a real reset_time (e.g. synthetic fixtures with only reset_in_seconds).
-  return { bucket: incoming, source: 'incoming', changedCache: false };
+  return { bucket: incoming, source: 'incoming', changedCache: true };
 }
 
 function materializeBucket(baseRaw, winner, now) {
@@ -244,7 +259,10 @@ function normalizeAccountBucketMap(rawBuckets, fallbackObservedAt, now, maxAgeMs
 }
 
 export function readAllAccountQuotas({ baseDir = configDir(homedir()), now = Date.now(), maxAgeMs = MAX_ACCOUNT_QUOTA_RETENTION_MS } = {}) {
-  const parsed = readRawQuotaCache(quotaCachePath(baseDir));
+  return collectAccounts(readRawQuotaCache(quotaCachePath(baseDir)), now, maxAgeMs);
+}
+
+function collectAccounts(parsed, now, maxAgeMs) {
   if (!parsed) return {};
 
   const out = {};
@@ -279,6 +297,7 @@ export function readSharedQuota({
   now = Date.now(),
   accountKey = 'default',
   allowTopLevelFallback = false,
+  maxAgeMs = MAX_CACHE_AGE_MS,
 } = {}) {
   const parsed = readRawQuotaCache(quotaCachePath(baseDir));
   if (!parsed) return null;
@@ -290,7 +309,7 @@ export function readSharedQuota({
   const accountEntry = hasAccountsMap ? parsed.accounts[requestedKey] : null;
   if (accountEntry && typeof accountEntry === 'object' && accountEntry.buckets && typeof accountEntry.buckets === 'object') {
     const updatedAt = nonNeg(accountEntry.updatedAt) ?? nonNeg(parsed.updatedAt) ?? now;
-    const buckets = normalizeAccountBucketMap(accountEntry.buckets, updatedAt, now, MAX_CACHE_AGE_MS);
+    const buckets = normalizeAccountBucketMap(accountEntry.buckets, updatedAt, now, maxAgeMs);
     return {
       accountKey: requestedKey,
       updatedAt,
@@ -311,7 +330,7 @@ export function readSharedQuota({
     return null;
   }
   const updatedAt = nonNeg(parsed.updatedAt) ?? now;
-  const buckets = normalizeAccountBucketMap(parsed.buckets, updatedAt, now, MAX_CACHE_AGE_MS);
+  const buckets = normalizeAccountBucketMap(parsed.buckets, updatedAt, now, maxAgeMs);
   return {
     accountKey: cachedAccount,
     updatedAt,
@@ -338,19 +357,59 @@ export function mergeQuotaSnapshots(snapshots = [], now = Date.now()) {
   return Object.keys(merged).length > 0 ? merged : null;
 }
 
-export function syncSharedQuota(
-  rawQuota,
-  { baseDir = configDir(homedir()), now = Date.now(), accountKey = 'default', updateTopLevel = true } = {},
-) {
-  if (!rawQuota || typeof rawQuota !== 'object') return rawQuota;
+// Atomic rename protects readers, but two simultaneous read/modify/write cycles
+// can still lose each other's changes. Lock only for writes and re-read inside.
+function withQuotaWrite(baseDir, write) {
+  mkdirSync(baseDir, { recursive: true });
+  const lock = join(baseDir, '.quota-cache.lock');
+  const token = `${process.pid}-${Math.random().toString(36).slice(2)}`;
+  const deadline = performance.now() + 100;
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      writeFileSync(lock, token, { flag: 'wx', mode: 0o600 });
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST' || performance.now() >= deadline) throw err;
+      // An interrupted statusline worker can leave an orphaned lock.
+      const stat = statSync(lock, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (Date.now() - stat.mtimeMs > 5000) rmSync(lock, { force: true });
+      else Atomics.wait(wait, 0, 0, 2);
+    }
+  }
+  try {
+    return write();
+  } finally {
+    if (readFileSync(lock, 'utf8') === token) rmSync(lock, { force: true });
+  }
+}
 
-  const resolvedKey = typeof accountKey === 'string' && accountKey.trim() ? accountKey.trim() : 'default';
-  const existingCache = readSharedQuota({ baseDir, now, accountKey: resolvedKey });
+function updateAccountCache(baseDir, key, now, updateTopLevel, edit) {
+  return withQuotaWrite(baseDir, () => {
+    const path = quotaCachePath(baseDir);
+    const raw = readRawQuotaCache(path);
+    const accounts = {};
+    for (const [id, { updatedAt, buckets }] of Object.entries(collectAccounts(raw, now, MAX_ACCOUNT_QUOTA_RETENTION_MS))) {
+      accounts[id] = { updatedAt, buckets };
+    }
+    const result = edit(accounts[key]);
+    if (!result.changed) return result;
+    accounts[key] = { updatedAt: now, buckets: result.buckets };
+    const accountKey = !updateTopLevel && accounts[raw?.accountKey] ? raw.accountKey : key;
+    const payload = { version: 2, accountKey, ...accounts[accountKey], accounts };
+    writeFileAtomic(path, JSON.stringify(payload) + '\n');
+    return result;
+  });
+}
+
+function reconcileQuota(rawQuota, existingCache, { now, previousQuota, previousRenderAt, sessionStartedAt }) {
   const nextCacheBuckets = existingCache ? { ...existingCache.buckets } : {};
   const mergedQuota = { ...rawQuota };
 
   let anyAdopted = false;
   let cacheDirty = !existingCache;
+  let replenished = false;
 
   for (const [id, rawBucket] of Object.entries(rawQuota)) {
     if (!rawBucket || typeof rawBucket !== 'object' || rawBucket.disabled === true) continue;
@@ -358,58 +417,64 @@ export function syncSharedQuota(
     if (!incoming) continue;
 
     const cached = nextCacheBuckets[id] || null;
-    const { bucket: winner, source, changedCache } = pickFresherBucket(incoming, cached, now);
+    const previous = normalizeQuotaBucket(previousQuota?.[id], 0);
+    if (previous && sessionStartedAt != null) previous.observedAt = sessionStartedAt;
+    // Old sessions only saved the displayed balance. On the first redraw after
+    // upgrading, respect a newer account snapshot unless a new window started.
+    if (cached && !previous && previousRenderAt != null && previousRenderAt < cached.observedAt &&
+        cached.observedAt <= now && !isBucketResetDue(cached, now)) {
+      mergedQuota[id] = materializeBucket(rawBucket, cached, now);
+      anyAdopted = true;
+      continue;
+    }
+    const { bucket: winner, source, changedCache } = pickFresherBucket(incoming, cached, now, previous);
     if (!winner) continue;
 
     if (source === 'cached') {
       mergedQuota[id] = materializeBucket(rawBucket, winner, now);
       anyAdopted = true;
     } else if (changedCache) {
+      if (!cached || balanceDelta(winner, cached) > FRACTION_EPSILON ||
+          (cached.reset_ts !== null && cached.reset_ts <= now && winner.reset_ts > now)) {
+        replenished = true;
+      }
       nextCacheBuckets[id] = winner;
       cacheDirty = true;
     }
   }
 
-  if (cacheDirty && Object.keys(nextCacheBuckets).length > 0) {
-    try {
-      const existingRaw = readRawQuotaCache(quotaCachePath(baseDir));
-      const existingAccounts = readAllAccountQuotas({ baseDir, now });
-      const accounts = {};
-      for (const [k, entry] of Object.entries(existingAccounts)) {
-        accounts[k] = {
-          updatedAt: entry.updatedAt,
-          buckets: entry.buckets,
-        };
-      }
-      accounts[resolvedKey] = {
-        updatedAt: now,
-        buckets: nextCacheBuckets,
-      };
-      const topKey = updateTopLevel
-        ? resolvedKey
-        : typeof existingRaw?.accountKey === 'string' && existingRaw.accountKey.trim()
-          ? existingRaw.accountKey.trim()
-          : resolvedKey;
-      const topBuckets =
-        topKey === resolvedKey
-          ? nextCacheBuckets
-          : accounts[topKey]?.buckets || existingRaw?.buckets || nextCacheBuckets;
-      const topUpdatedAt =
-        topKey === resolvedKey ? now : accounts[topKey]?.updatedAt || existingRaw?.updatedAt || now;
-      const payload = {
-        version: 2,
-        accountKey: topKey,
-        updatedAt: topUpdatedAt,
-        buckets: topBuckets,
-        accounts,
-      };
-      writeFileAtomic(quotaCachePath(baseDir), JSON.stringify(payload) + '\n');
-    } catch {
-      // Never fail statusline rendering due to disk issues.
-    }
-  }
+  return {
+    quota: anyAdopted ? mergedQuota : rawQuota,
+    buckets: nextCacheBuckets,
+    changed: cacheDirty && Object.keys(nextCacheBuckets).length > 0,
+    replenished,
+  };
+}
 
-  return anyAdopted ? mergedQuota : rawQuota;
+export function syncSharedQuota(rawQuota, options) {
+  return syncSharedQuotaState(rawQuota, options).quota;
+}
+
+export function syncSharedQuotaState(
+  rawQuota,
+  {
+    baseDir = configDir(homedir()), now = Date.now(), accountKey = 'default', updateTopLevel = true,
+    previousQuota = null, previousRenderAt = null, sessionStartedAt = null,
+  } = {},
+) {
+  if (!rawQuota || typeof rawQuota !== 'object') return { quota: rawQuota };
+
+  const resolvedKey = typeof accountKey === 'string' && accountKey.trim() ? accountKey.trim() : 'default';
+  const reconcile = (entry) => reconcileQuota(rawQuota, entry, { now, previousQuota, previousRenderAt, sessionStartedAt });
+  const preview = reconcile(readSharedQuota({ baseDir, now, accountKey: resolvedKey, maxAgeMs: MAX_ACCOUNT_QUOTA_RETENTION_MS }));
+  if (!preview.changed) return preview;
+
+  try {
+    return updateAccountCache(baseDir, resolvedKey, now, updateTopLevel, reconcile);
+  } catch {
+    // Quota storage is optional. Always render a frame, even on a busy or read-only disk.
+    return { quota: preview.quota, failed: true };
+  }
 }
 
 export function replaceAccountQuotaSnapshot(
@@ -428,34 +493,6 @@ export function replaceAccountQuotaSnapshot(
   }
   if (Object.keys(nextBuckets).length === 0) return null;
 
-  const existingRaw = readRawQuotaCache(quotaCachePath(baseDir));
-  const existingAccounts = readAllAccountQuotas({ baseDir, now });
-  const accounts = {};
-  for (const [k, entry] of Object.entries(existingAccounts)) {
-    accounts[k] = {
-      updatedAt: entry.updatedAt,
-      buckets: entry.buckets,
-    };
-  }
-  accounts[key] = {
-    updatedAt: now,
-    buckets: nextBuckets,
-  };
-
-  const topKey =
-    typeof existingRaw?.accountKey === 'string' && existingRaw.accountKey.trim()
-      ? existingRaw.accountKey.trim()
-      : key;
-  const topBuckets = topKey === key ? nextBuckets : accounts[topKey]?.buckets || existingRaw?.buckets || nextBuckets;
-  const topUpdatedAt = topKey === key ? now : accounts[topKey]?.updatedAt || existingRaw?.updatedAt || now;
-
-  const payload = {
-    version: 2,
-    accountKey: topKey,
-    updatedAt: topUpdatedAt,
-    buckets: topBuckets,
-    accounts,
-  };
-  writeFileAtomic(quotaCachePath(baseDir), JSON.stringify(payload) + '\n');
+  updateAccountCache(baseDir, key, now, false, () => ({ changed: true, buckets: nextBuckets }));
   return nextBuckets;
 }

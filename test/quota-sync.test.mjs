@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { Worker } from 'node:worker_threads';
 import {
   extractAccountKey,
   isBucketResetDue,
@@ -14,6 +15,121 @@ import {
   readSharedQuota,
   syncSharedQuota,
 } from '../src/quota-sync.mjs';
+
+test('simultaneous updates to separate pools and accounts cannot overwrite a refill', async (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'agy-bar-concurrent-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const now = Date.parse('2026-12-01T06:00:00Z');
+  const reset_time = '2026-12-03T05:00:00Z';
+  const pool = (id, remaining_fraction) => ({ [id]: { remaining_fraction, reset_time } });
+  syncSharedQuota(pool('gemini-weekly', 0.52), { baseDir, accountKey: 'main', now: now - 300_000 });
+  const updates = [
+    ['main', pool('gemini-weekly', 0.97)], ['main', pool('gemini-5h', 0.96)],
+    ['main', pool('3p-weekly', 0.4)], ['main', pool('3p-5h', 0.7)],
+    ['second', pool('gemini-weekly', 0.8)], ['second', pool('gemini-5h', 0.3)],
+  ];
+  const moduleUrl = new URL('../src/quota-sync.mjs', import.meta.url).href;
+  const barrier = new Int32Array(new SharedArrayBuffer(4));
+  await Promise.all(updates.map(([accountKey, quota]) => new Promise((resolve, reject) => {
+    const worker = new Worker(`
+      const { workerData: { moduleUrl, count, barrier, quota, opts } } = require('node:worker_threads');
+      import(moduleUrl).then(({ syncSharedQuota }) => {
+        if (Atomics.add(barrier, 0, 1) + 1 === count) Atomics.notify(barrier, 0);
+        const ready = Atomics.load(barrier, 0);
+        if (ready < count) Atomics.wait(barrier, 0, ready, 5000);
+        syncSharedQuota(quota, opts);
+      });
+    `, { eval: true, workerData: { moduleUrl, count: updates.length, barrier, quota, opts: { baseDir, now, accountKey } } });
+    worker.once('error', reject);
+    worker.once('exit', (code) => code === 0 ? resolve() : reject(new Error('worker exited ' + code)));
+  })));
+  const all = readAllAccountQuotas({ baseDir, now });
+  for (const [key, quota] of updates) {
+    const [id, expected] = Object.entries(quota)[0];
+    assert.equal(all[key]?.buckets[id]?.remaining_fraction, expected.remaining_fraction, key + ' ' + id);
+  }
+});
+
+test('a replenished weekly balance replaces an hours-old low reading even when the reset time is unchanged', (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'agy-bar-replenish-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const key = { baseDir, accountKey: 'main' };
+  const now = Date.parse('2026-12-01T06:00:00Z');
+  const weekly = (remaining_fraction) => ({
+    'gemini-weekly': { remaining_fraction, reset_time: '2026-12-03T05:00:00Z' },
+  });
+  syncSharedQuota(weekly(0.52), { ...key, now: Date.parse('2026-12-01T01:30:00Z') });
+  const result = syncSharedQuota(weekly(0.97), { ...key, now });
+  assert.equal(result['gemini-weekly'].remaining_fraction, 0.97);
+  assert.equal(readSharedQuota({ ...key, now }).buckets['gemini-weekly'].remaining_fraction, 0.97);
+});
+
+test('an idle session replay after six hours cannot replace a still-valid weekly refill', (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'agy-bar-overnight-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const now = Date.parse('2026-12-01T06:00:00Z');
+  const weekly = (remaining_fraction) => ({
+    'gemini-weekly': { remaining_fraction, reset_time: '2026-12-03T05:00:00Z' },
+  });
+  syncSharedQuota(weekly(0.97), { baseDir, now });
+  const resumed = { baseDir, now: now + 17 * 3600_000, previousQuota: weekly(0.52) };
+  const stale = syncSharedQuota(weekly(0.52), resumed);
+  assert.equal(stale['gemini-weekly'].remaining_fraction, 0.97);
+  const fresh = syncSharedQuota(weekly(0.86), resumed);
+  assert.equal(fresh['gemini-weekly'].remaining_fraction, 0.86);
+});
+
+test('an observed refill at the reset boundary counts even if the next timer is not assigned yet', (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'agy-bar-boundary-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const reset_time = '2026-12-01T09:30:00Z';
+  const now = Date.parse(reset_time);
+  const empty = { 'gemini-5h': { remaining_fraction: 0, reset_time } };
+  const full = { 'gemini-5h': { remaining_fraction: 1, reset_time } };
+  syncSharedQuota(empty, { baseDir, now: now - 2000 });
+  const result = syncSharedQuota(full, { baseDir, now, previousQuota: empty });
+  assert.equal(result['gemini-5h'].remaining_fraction, 1);
+  const reloaded = syncSharedQuota(empty, { baseDir, now: now + 3000, previousQuota: empty });
+  assert.equal(reloaded['gemini-5h'].remaining_fraction, 1);
+});
+
+test('older snapshots cannot roll back a refill in either order, including amount-based quotas', () => {
+  const now = Date.parse('2026-12-01T06:00:00Z');
+  const reset_time = '2026-12-03T05:00:00Z';
+  const sample = (observedAt, fraction, amount) => ({
+    observedAt,
+    quota: {
+      'gemini-weekly': { remaining_fraction: fraction, reset_time },
+      'credits': { remaining_amount: amount, reset_time },
+    },
+  });
+  const before = sample(now - 300_000, 0.52, 10);
+  const after = sample(now, 0.97, 200);
+  for (const order of [[after, before], [before, after]]) {
+    const result = mergeQuotaSnapshots(order, now);
+    assert.equal(result['gemini-weekly'].remaining_fraction, 0.97);
+    assert.equal(result.credits.remaining_amount, 200);
+  }
+});
+
+test('an initially ambiguous reading can outlive the grace period but cannot override subsequent usage', (t) => {
+  const baseDir = mkdtempSync(join(tmpdir(), 'agy-bar-grace-'));
+  t.after(() => rmSync(baseDir, { recursive: true, force: true }));
+  const now = Date.parse('2026-12-01T06:00:00Z');
+  const weekly = (remaining_fraction) => ({
+    'gemini-weekly': { remaining_fraction, reset_time: '2026-12-03T05:00:00Z' },
+  });
+  const first = weekly(0.97);
+  const previousQuota = { 'gemini-weekly': { ...first['gemini-weekly'], observedAt: now + 5000 } };
+  syncSharedQuota(weekly(0.52), { baseDir, now });
+  const grace = syncSharedQuota(first, { baseDir, now: now + 5000 });
+  assert.equal(grace['gemini-weekly'].remaining_fraction, 0.52);
+  const confirmed = syncSharedQuota(first, { baseDir, now: now + 90_000, previousQuota });
+  assert.equal(confirmed['gemini-weekly'].remaining_fraction, 0.97);
+  syncSharedQuota(weekly(0.89), { baseDir, now: now + 100_000 });
+  const replay = syncSharedQuota(first, { baseDir, now: now + 300_000, previousQuota });
+  assert.equal(replay['gemini-weekly'].remaining_fraction, 0.89);
+});
 
 test('syncSharedQuota propagates newer reset windows and lower same-window usage across idle terminals', () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-bar-quota-'));

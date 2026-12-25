@@ -23,6 +23,10 @@ The default `dashboard` layout uses two lines. On narrow panes it drops fields t
 | `5h` · `7d` | Remaining quota and reset time for the current model pool. The gauge warns at 25% remaining and turns red at 10%. |
 | `(ready)` · `(due)` | The five-hour reset time has passed. `(ready)` indicates weekly quota is available. `(due)` can appear when the weekly limit still blocks use. |
 
+Windows using the same account share quota readings. When AGY reports a balance increase in a session, the status bar reflects it even if the reset time stays the same. Reaching the end of a countdown alone does not set the balance to 100%.
+
+On macOS and Linux, a refill or `/swap refresh` requests a redraw in idle windows whose account, process and terminal agy-bar can verify. Other windows sync the next time AGY calls the status bar. When all windows are idle, the bar does not poll the network. Run `agy usage` to check the current balance or enter `/swap refresh work` to refresh a saved account named `work`.
+
 During a history refresh, the status bar keeps the last complete totals on screen. Full CLI and Desktop history and database-backed timings use Node.js 22.13 or newer. On Node.js 20, `stats` can use the local usage ledger.
 
 ## Tab titles

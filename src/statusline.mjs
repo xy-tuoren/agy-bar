@@ -82,6 +82,8 @@ export async function runStatusline({ stdin = process.stdin, stdout = process.st
       summaryTitle,
       tabSync,
       sessionAccount,
+      quotaAccountKey: probes.quotaAccountKey,
+      quotaInput: payload.quota,
       cacheTtlSec: config.cacheTtlSec,
       enableLedger: config.ledger,
     });

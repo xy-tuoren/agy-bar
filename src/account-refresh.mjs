@@ -16,6 +16,7 @@ import {
 import { configDir } from './config.mjs';
 import { createKeyringBackend } from './keyring.mjs';
 import { resolveEffectiveProxy } from './proxy.mjs';
+import { redrawIdleQuota } from './quota-redraw.mjs';
 import { replaceAccountQuotaSnapshot } from './quota-sync.mjs';
 
 export const OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -568,6 +569,7 @@ export async function refreshSingleAccountQuota(
 
   const quotaKey = updatedSlot?.quotaKey || slot.quotaKey || slot.emailHash || slot.id;
   replaceAccountQuotaSnapshot(quotaKey, buckets, { baseDir, now });
+  redrawIdleQuota({ baseDir, now, accountKey: quotaKey, accountId: slot.id });
 
   const resolvedTier = updatedSlot?.tier || tier || null;
   const resolvedWeight = normalizeAccountWeight(updatedSlot?.weight, { fallback: previousWeight });

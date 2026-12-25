@@ -7,7 +7,8 @@ import { configDir } from './config.mjs';
 import { readGitInfo } from './git.mjs';
 import { requestHistoryRefresh } from './history-refresh.mjs';
 import { maybeTriggerBackgroundPricingSync } from './pricing-sync.mjs';
-import { extractAccountKey, syncSharedQuota } from './quota-sync.mjs';
+import { redrawIdleQuota } from './quota-redraw.mjs';
+import { extractAccountKey, syncSharedQuotaState } from './quota-sync.mjs';
 import { readConversationSummaryTitle, readLatestStepTiming } from './step-timing.mjs';
 import { buildTabTitle, syncTabTitle } from './tab-title.mjs';
 import { deriveSessionId, resolveSessionTitles } from './telemetry.mjs';
@@ -54,15 +55,21 @@ async function collect({ payload, config, prevSession, hostPid, now, plain, refr
   }
 
   publish({ sessionAccount, showAccount: accountIndex.accounts.length >= 2 });
-  const syncedQuota = payload?.quota
-    ? syncSharedQuota(payload.quota, {
-        now,
-        accountKey: extractAccountKey(payload, {
-          fallbackAccountKey: sessionAccount?.quotaKey ?? activeAccountState?.activeQuotaKey ?? null,
-        }),
-      })
-    : null;
-  if (syncedQuota) publish({ quota: syncedQuota });
+  const accountKey = extractAccountKey(payload, {
+    fallbackAccountKey: sessionAccount?.quotaKey ?? activeAccountState?.activeQuotaKey ?? null,
+  });
+  const previousQuota = prevSession?.quotaAccountKey === accountKey ? prevSession.quotaInput : null;
+  const { quota: syncedQuota, failed, replenished } = syncSharedQuotaState(payload?.quota, {
+    now, accountKey, previousQuota,
+    sessionStartedAt: prevSession?.startedAt,
+    previousRenderAt: !prevSession?.quotaAccountKey && prevSession?.quota ? prevSession.updatedAt : null,
+  });
+  // Only remember the raw input once shared state has caught up. A failed
+  // write must retry on the next tick even if the balance hasn't changed.
+  if (syncedQuota) publish({ quota: syncedQuota, quotaAccountKey: failed ? null : accountKey });
+  if (replenished && !plain) {
+    redrawIdleQuota({ now, accountKey, accountId: sessionAccount?.id, sessionId: deriveSessionId(payload) });
+  }
   const effectivePayload = syncedQuota && syncedQuota !== payload.quota ? { ...payload, quota: syncedQuota } : payload;
   const cwd = effectivePayload?.workspace?.current_dir || effectivePayload?.cwd || null;
   const wantGitStatus = Boolean(config.show.gitDirty || config.show.gitDiff);

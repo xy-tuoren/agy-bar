@@ -128,11 +128,11 @@ export function renderMonitorFrame(
   );
   lines.push(fg('─'.repeat(ruleWidth), p.sep, useColor));
 
-  // Merge quota across shared cache + all sessions so the freshest reset window and usage always win.
-  const latestQuota = mergeQuotaSnapshots(
-    [sharedQuota, ...sessions.map((s) => ({ quota: s.quota, observedAt: s.updatedAt }))],
-    now,
-  );
+  // The per-account cache already reconciled raw inputs. Re-merging displayed
+  // snapshots can undo a refill or mix in a different account's balance.
+  const latestQuota = sharedQuota && Object.keys(sharedQuota).length
+    ? sharedQuota
+    : mergeQuotaSnapshots(sessions.map((s) => ({ quota: s.quota, observedAt: s.updatedAt })), now);
   if (latestQuota) {
     const labelOrder = Object.keys(QUOTA_LABELS);
     const sortedEntries = Object.entries(latestQuota).sort(([a], [b]) => {

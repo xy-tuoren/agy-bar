@@ -147,9 +147,11 @@ function pickQuotaSnapshot(quota) {
   for (const [id, bucket] of Object.entries(quota)) {
     if (!bucket || typeof bucket !== 'object' || bucket.disabled === true) continue;
     const remaining = nonNeg(bucket.remaining_fraction);
-    if (remaining !== null) {
+    const amount = nonNeg(bucket.remaining_amount);
+    if (remaining !== null || amount !== null) {
       out[id] = {
         remaining,
+        ...(amount !== null ? { remaining_amount: amount } : {}),
         reset_time: typeof bucket.reset_time === 'string' ? bucket.reset_time : null,
         reset_in_seconds: nonNeg(bucket.reset_in_seconds),
       };
@@ -186,6 +188,8 @@ export function recordTelemetry(
     prevSession = undefined,
     tabSync = null,
     sessionAccount = null,
+    quotaAccountKey = null,
+    quotaInput = null,
     baseDir = configDir(homedir()),
     cacheTtlSec = 300,
     enableLedger = true,
@@ -417,6 +421,7 @@ export function recordTelemetry(
     : tabSync?.changed && !tabSync.written
       ? tabSync.error || 'write_failed'
       : prev?.lastTabError ?? null;
+  const previousInput = prev?.quotaAccountKey === quotaAccountKey ? prev?.quotaInput : null;
 
   const nextState = {
     sessionId,
@@ -472,6 +477,10 @@ export function recordTelemetry(
     sessionTurns,
     sessionCostUsd,
     sessionCacheSavedUsd,
+    quotaAccountKey: quotaAccountKey || prev?.quotaAccountKey || null,
+    quotaInput: quotaAccountKey
+      ? { ...previousInput, ...pickQuotaSnapshot(quotaInput) }
+      : prev?.quotaInput || null,
     quota: pickQuotaSnapshot(p.quota) || prev?.quota || null,
   };
 
