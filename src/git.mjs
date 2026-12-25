@@ -147,6 +147,7 @@ export function readGitInfo(
     cachedDirty = null,
     cachedDiff = null,
     timeoutMs = 140,
+    onBranch = null,
   } = {},
 ) {
   if (!cwd || typeof cwd !== 'string') return null;
@@ -173,6 +174,8 @@ export function readGitInfo(
       removed = cachedDiff.removed;
     }
   } else if (needStatus) {
+    // The branch is already known even if spawning Git consumes the remaining probe budget.
+    onBranch?.(branch);
     dirtyChecked = true;
     try {
       const statusArgs = checkDiff

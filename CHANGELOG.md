@@ -7,6 +7,7 @@ All notable changes to **agy-bar** are documented here.
 ### Fixed
 - Show replenished 5-hour and weekly balances even when AGY keeps the same reset time. Idle terminals and the monitor now retain the updated balance across redraws. Concurrent writes to different quota pools and accounts preserve each other's changes.
 - On macOS and Linux, request a redraw in verified idle AGY terminals on the same account after a refill or an explicit quota refresh.
+- Show the branch read from Git HEAD even when gathering working tree changes exceeds the status bar's time budget.
 
 ## [1.5.8] - 2026-12-18
 

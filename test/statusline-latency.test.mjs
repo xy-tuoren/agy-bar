@@ -79,6 +79,26 @@ test('a stalled build workspace cannot hold the statusline or lose a telemetry u
   assert.deepEqual(turns.map((it) => it.output), [600]);
 });
 
+test('a slow git status cannot hide a branch change or a live quota refill', (t) => {
+  const { home, payload, session, tick } = fixture(t, { dbTiming: false }, 'slow-git');
+  const head = join(home, '.git', 'HEAD');
+  mkdirSync(join(home, '.git'));
+  writeFileSync(head, 'ref: refs/heads/after-build\n');
+  payload.quota = { 'gemini-5h': { remaining_fraction: 0.97, reset_in_seconds: 7200 } };
+  const output = tick(`
+    const cp = require('node:child_process');
+    const exec = cp.execFileSync;
+    cp.execFileSync = (command, args, ...rest) => {
+      if (command === 'git' && args.includes('status')) stall();
+      return exec(command, args, ...rest);
+    };
+    require('node:module').syncBuiltinESMExports();
+  `);
+  assert.match(output, /after-build/);
+  assert.match(output, /5h[^\n]*97%/);
+  assert.equal(session().gitCheckedAt, null, 'an incomplete git status must remain eligible for retry');
+});
+
 test('a slow SQLite step query still renders live quota and history totals and retries on the next tick', async (t) => {
   let DatabaseSync;
   try {

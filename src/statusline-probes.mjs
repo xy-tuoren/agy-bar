@@ -84,6 +84,7 @@ async function collect({ payload, config, prevSession, hostPid, now, plain, refr
   const git =
     config.show.git && cwd
       ? readGitInfo(cwd, {
+          onBranch: (branch) => publish({ git: { branch } }),
           checkDirty: config.show.gitDirty,
           checkDiff: config.show.gitDiff,
           cachedDirty: canReuseGitStatus ? Boolean(prevSession.dirty) : null,
