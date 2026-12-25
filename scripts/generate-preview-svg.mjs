@@ -179,7 +179,7 @@ const darkCard = buildSection({
   rows: [
     { label: 'DASHBOARD · HEALTHY (Gemini 4 Neon · 5-min cache TTL + tok/s)', lines: darkNormal },
     { label: 'DASHBOARD · WARNING (Vim NORMAL badge · amber context & 5h quota · 1m08s cache TTL)', lines: darkWarning },
-    { label: 'DASHBOARD · CRITICAL (danger red · →/compact hint · 18s cache TTL)', lines: darkCritical },
+    { label: 'DASHBOARD · CRITICAL (danger red · ⚠ /compact hint · 18s cache TTL)', lines: darkCritical },
     { label: 'COMPACT · SINGLE-LINE (nord theme · Claude Sonnet 4.6)', lines: darkCompact },
   ],
 });

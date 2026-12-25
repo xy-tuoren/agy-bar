@@ -16,12 +16,15 @@ The default `dashboard` layout uses two lines. On narrow panes it drops fields t
 
 | Session metric | Meaning and default thresholds |
 | --- | --- |
-| `CTX 85% (1.0M)` | Context used and total window capacity. The gauge warns at 70% and shows `→/compact` at 88%. |
+| `CTX 50.5% (529K/1.0M)` | Current input tokens as a percentage of the full context window, followed by the used and total token counts. The gauge turns amber at 70% and red at 88% by default. |
+| `⚠ /compact` | Appears when AGY reports at least 88% usage by default. AGY can measure against a smaller compaction budget, so the hint can appear when the full window is only half used. |
 | `CACHE 88%·3m42s` | Cache hit rate and estimated time left in the five-minute cache window. The timer turns amber at 90 seconds and red at 30. |
 | `TTFT 1.9s·158t/s` | Time to first token, then streaming tokens per second. The speed excludes the initial wait. TTFT warns at 8 seconds and turns red at 15. |
 | `~$0.18` | Estimated API cost for the conversation, including nested subagents. Use `agy-bar pricing show` to see the rates. |
 | `5h` · `7d` | Remaining quota and reset time for the current model pool. The gauge warns at 25% remaining and turns red at 10%. |
 | `(ready)` · `(due)` | The five-hour reset time has passed. `(ready)` indicates weekly quota is available. `(due)` can appear when the weekly limit still blocks use. |
+
+When AGY omits the input count or the window size, `CTX` falls back to a reported percentage between 0% and 100%. An out-of-range reading displays as `--` and can still trigger the compaction hint.
 
 Windows using the same account share quota readings. When AGY reports a balance increase in a session, the status bar reflects it even if the reset time stays the same. Reaching the end of a countdown alone does not set the balance to 100%.
 

@@ -81,7 +81,7 @@ test('tracks turn speed (tok/s), 5-min cache TTL countdown, context delta, and a
     assert.equal(r2.turnElapsedSec, null);
     assert.equal(r2.speedTokPerSec, 150);
     assert.equal(r2.turnDurationMs, 10_000);
-    assert.equal(r2.contextDelta, 25_000);
+    assert.equal(r2.contextDelta, 12_000);
     assert.equal(r2.cacheRemainingSec, 300);
 
     // 250 seconds later with no new turn -> cache TTL counts down to 50s.

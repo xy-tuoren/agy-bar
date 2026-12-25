@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { classifyAgentActivity, countRunningSubagents } from './agent-state.mjs';
+import { classifyAgentActivity, countRunningSubagents, resolveContextUsage } from './agent-state.mjs';
 import { bold, clipAnsi, detectColorDepth, fg, sanitizeText, visibleWidth } from './ansi.mjs';
 import { BAR_STYLES, DEFAULT_CONFIG, normalizeConfig } from './config.mjs';
 import { formatUsd } from './pricing.mjs';
@@ -582,13 +582,24 @@ function computeCachePercent(context) {
   return (cached / (input + cached)) * 100;
 }
 
+function formatContextCapacity(totalIn, size) {
+  const capacity = formatTokens(size);
+  if (totalIn === null || totalIn > size) return capacity;
+  if (totalIn === 0) return `0/${capacity}`;
+  if (totalIn === size) return `${capacity}/${capacity}`;
+  // Avoid showing 1.0M/1.0M when a 1,048,576-token window still has room.
+  if (totalIn >= 999_500 && size < 1_000_000_000) {
+    return `${(totalIn / 1_000_000).toFixed(2)}M/${(size / 1_000_000).toFixed(2)}M`;
+  }
+  const used = totalIn >= 100_000 && totalIn < 999_500 ? `${Math.round(totalIn / 1000)}K` : formatTokens(totalIn);
+  return `${used}/${capacity}`;
+}
+
 function buildContextSegment(payload, opts, config, palette, color, telemetry) {
-  const context = payload?.context_window || {};
   const { show, barStyle, barWidth, colorMode } = config;
   if (!show.context) return '';
   const { warn: contextWarn, danger: contextDanger } = resolveContextThresholds(payload?.model, config);
-  const pct = nonNegNumber(context?.used_percentage);
-  const size = nonNegNumber(context?.context_window_size);
+  const { usedPct: pct, compactPct, totalIn, windowSize: size } = resolveContextUsage(payload?.context_window);
   const pctText = pct === null ? '--' : `${pct.toFixed(1)}%`;
   const healthyColor = colorMode === 'distinct' ? palette.accent : palette.good;
   const tone =
@@ -617,10 +628,10 @@ function buildContextSegment(payload, opts, config, palette, color, telemetry) {
     pieces.push(fg(`+${formatTokens(telemetry.contextDelta)}`, palette.muted, color));
   }
   if (opts.withCapacity && show.capacity && size !== null && size > 0) {
-    pieces.push(fg(`(${formatTokens(size)})`, palette.muted, color));
+    pieces.push(fg(`(${formatContextCapacity(totalIn, size)})`, palette.muted, color));
   }
-  if (opts.withCompactHint && show.compactHint && pct !== null && pct >= contextDanger) {
-    pieces.push(bold(fg('→/compact', palette.danger, color), color));
+  if (opts.withCompactHint && show.compactHint && compactPct !== null && compactPct >= contextDanger) {
+    pieces.push(bold(fg('⚠ /compact', palette.danger, color), color));
   }
   return pieces.join(' ');
 }
@@ -763,10 +774,12 @@ function renderMetricsRow(
     { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: true, withReset: true, withCache: true, withCacheTtl: true, withTtft: true, withSpeed: true, shortPerf: true, withCost: false, withSession: false, withDelta: true, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
     { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: true, withReset: true, withCache: true, withCacheTtl: true, withTtft: true, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
     { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: true, withReset: true, withCache: true, withCacheTtl: true, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
-    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: true, withReset: false, withCache: true, withCacheTtl: true, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: true, shortLabel: false, tight: false },
-    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: false, withReset: true, withCache: true, withCacheTtl: true, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: true, shortLabel: false, tight: false },
-    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: false, withReset: false, withCache: true, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: true, shortLabel: false, tight: false },
-    { withPrefix: includePrefix, withGit: false, withBar: false, withQuotaBar: false, withReset: false, withCache: true, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: true, shortLabel: false, tight: false },
+    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: true, withReset: false, withCache: true, withCacheTtl: true, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
+    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: false, withReset: true, withCache: true, withCacheTtl: true, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
+    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: false, withReset: false, withCache: true, withCacheTtl: true, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
+    { withPrefix: includePrefix, withGit: includePrefix, withBar: true, withQuotaBar: false, withReset: false, withCache: true, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
+    { withPrefix: includePrefix, withGit: false, withBar: false, withQuotaBar: false, withReset: false, withCache: true, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
+    { withPrefix: false, withGit: false, withBar: false, withQuotaBar: false, withReset: false, withCache: false, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: true, withCapacity: true, shortLabel: false, tight: false },
     { withPrefix: false, withGit: false, withBar: false, withQuotaBar: false, withReset: false, withCache: false, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: true, shortLabel: false, tight: false },
     { withPrefix: false, withGit: false, withBar: false, withQuotaBar: false, withReset: false, withCache: false, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: false, shortLabel: false, tight: false },
     { withPrefix: false, withGit: false, withBar: false, withQuotaBar: false, withReset: false, withCache: false, withCacheTtl: false, withTtft: false, withSpeed: false, shortPerf: true, withCost: false, withSession: false, withDelta: false, withCompactHint: false, withCapacity: false, shortLabel: true, tight: true },

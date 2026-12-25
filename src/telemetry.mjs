@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
-import { classifyAgentActivity } from './agent-state.mjs';
+import { classifyAgentActivity, resolveContextUsage } from './agent-state.mjs';
 import { sanitizeText } from './ansi.mjs';
 import { configDir } from './config.mjs';
 import { writeFileAtomic } from './fs-atomic.mjs';
@@ -205,10 +205,8 @@ export function recordTelemetry(
 
   const ctx = p.context_window || {};
   const usage = ctx.current_usage && typeof ctx.current_usage === 'object' ? ctx.current_usage : null;
-  const totalIn = nonNeg(ctx.total_input_tokens);
+  const { totalIn, windowSize, usedPct, compactPct } = resolveContextUsage(ctx);
   const totalOut = nonNeg(ctx.total_output_tokens);
-  const usedPct = nonNeg(ctx.used_percentage);
-  const windowSize = nonNeg(ctx.context_window_size);
   const curIn = nonNeg(usage?.input_tokens) ?? 0;
   const curOut = nonNeg(usage?.output_tokens) ?? 0;
   const curCacheRead = nonNeg(usage?.cache_read_input_tokens) ?? 0;
@@ -227,7 +225,6 @@ export function recordTelemetry(
 
   const prevTotalOut = nonNeg(prev?.totalOut);
   const prevTotalIn = nonNeg(prev?.totalIn);
-  const prevUsedPct = nonNeg(prev?.usedPct);
 
   const outDelta =
     prev !== null && prevTotalOut !== null && totalOut !== null && totalOut > prevTotalOut
@@ -253,7 +250,13 @@ export function recordTelemetry(
   let lastTtftMs = nonNeg(prev?.lastTtftMs);
   let lastSpeedTokPerSec = nonNeg(prev?.lastSpeedTokPerSec);
   let lastTurnDurationMs = nonNeg(prev?.lastTurnDurationMs);
-  let lastContextDelta = typeof prev?.lastContextDelta === 'number' && Number.isFinite(prev.lastContextDelta) ? prev.lastContextDelta : null;
+  // A prompt can grow or be compacted before output advances. Never infer a
+  // token delta from percentages that may have different denominators.
+  let lastContextDelta = null;
+  if (!superseded && prev?.windowSize === windowSize && totalIn !== null && prevTotalIn !== null) {
+    if (inDelta > 0) lastContextDelta = inDelta;
+    else if (totalIn === prevTotalIn) lastContextDelta = nonNeg(prev.lastContextDelta);
+  }
 
   let hasDbCompletedAt = false;
   // Prefer exact step-level timestamps from local AGY read-only step metadata when available.
@@ -337,13 +340,6 @@ export function recordTelemetry(
           lastTurnDurationMs = durationMs;
         }
       }
-    }
-
-    if (windowSize && usedPct !== null && prevUsedPct !== null) {
-      const approxDelta = Math.round(((usedPct - prevUsedPct) / 100) * windowSize);
-      if (approxDelta > 0) lastContextDelta = approxDelta;
-    } else if (inDelta + outDelta > 0) {
-      lastContextDelta = inDelta + outDelta;
     }
 
     const billedInput = inDelta > 0 ? inDelta : curIn;
@@ -462,6 +458,7 @@ export function recordTelemetry(
     model: modelName,
     effort: sanitizeText(p.model?.effort || '') || null,
     usedPct,
+    compactPct,
     windowSize,
     totalIn,
     totalOut,

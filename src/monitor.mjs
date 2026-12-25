@@ -1,9 +1,10 @@
 import { readActiveAccountState } from './account-store.mjs';
+import { resolveContextUsage } from './agent-state.mjs';
 import { bold, clipPlain, detectColorDepth, fg, visibleWidth } from './ansi.mjs';
 import { loadConfig } from './config.mjs';
 import { formatUsd } from './pricing.mjs';
 import { isBucketResetDue, isWeeklyBucketBlocking, mergeQuotaSnapshots, readSharedQuota } from './quota-sync.mjs';
-import { formatReset, formatTtft, renderBar } from './render.mjs';
+import { formatReset, formatTtft, renderBar, resolveContextThresholds } from './render.mjs';
 import { listSessions } from './telemetry.mjs';
 import { resolvePalette } from './themes.mjs';
 
@@ -193,9 +194,13 @@ export function renderMonitorFrame(
     const wsCell = padRight(`${ws}${branchPart}`, wsWidth);
     const modelCell = padRight(s.model || '--', 17);
 
-    const pct = typeof s.usedPct === 'number' ? s.usedPct : null;
+    // Older session files store AGY's compaction percentage in usedPct.
+    const { usedPct: pct } = resolveContextUsage({
+      total_input_tokens: s.totalIn, context_window_size: s.windowSize, used_percentage: s.usedPct,
+    });
+    const { warn, danger } = resolveContextThresholds({ display_name: s.model }, config);
     const ctxTone =
-      pct === null ? p.muted : pct >= config.contextDanger ? p.danger : pct >= config.contextWarn ? p.warn : healthyCtxColor;
+      pct === null ? p.muted : pct >= danger ? p.danger : pct >= warn ? p.warn : healthyCtxColor;
     const ctxBar = renderBar(pct === null ? 0 : pct / 100, {
       width: 6,
       style: config.barStyle,

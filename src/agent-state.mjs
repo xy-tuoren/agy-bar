@@ -44,6 +44,18 @@ export function extractNativeCostUsd(payload) {
   return n !== null && n > 0 ? n : null;
 }
 
+export function resolveContextUsage(context) {
+  const totalIn = nonNegNumber(context?.total_input_tokens);
+  const windowSize = nonNegNumber(context?.context_window_size);
+  const reported = nonNegNumber(context?.used_percentage);
+  // AGY can report usage against a smaller compaction budget. Only the input
+  // count and the full window have the same basis across both reporting modes.
+  const usedPct = totalIn !== null && windowSize > 0
+    ? Math.min(100, (totalIn / windowSize) * 100)
+    : reported > 100 ? null : reported;
+  return { totalIn, windowSize, usedPct, compactPct: reported ?? usedPct };
+}
+
 /**
  * Single source of truth for classifying Antigravity CLI session activity across
  * tab titles, statusline badges, telemetry timers, and multi-CLI monitor.

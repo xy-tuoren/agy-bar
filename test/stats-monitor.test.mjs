@@ -127,7 +127,10 @@ test('renderMonitorFrame displays active multi-CLI sessions, CJK alignment, cost
         branch: 'main',
         dirty: true,
         model: 'Gemini 4 Carbon',
-        usedPct: 48.2,
+        // Saved by a previous release when usedPct held AGY's raw percentage.
+        usedPct: 104.851171875,
+        totalIn: 536838,
+        windowSize: 1048576,
         cacheHitPct: 88,
         lastActivityAt: now - 45_000,
         lastSpeedTokPerSec: 145,
@@ -157,7 +160,7 @@ test('renderMonitorFrame displays active multi-CLI sessions, CJK alignment, cost
     { now, color: true, env: { COLORTERM: 'truecolor' }, config: { theme: 'slate-dark', colorMode: 'health', barStyle: 'segments', cacheTtlSec: 300, contextWarn: 70, contextDanger: 88, quotaWarn: 25, quotaDanger: 10 } },
   );
 
-  // Health colorMode uses good green (52;211;153) for healthy 48.2% context bar.
+  // Health colorMode uses good green (52;211;153) for healthy 51.2% context bar.
   assert.ok(colored.includes('\x1b[38;2;52;211;153m▮▮▮'));
 
   const frame = stripAnsi(colored);
@@ -165,6 +168,8 @@ test('renderMonitorFrame displays active multi-CLI sessions, CJK alignment, cost
   assert.match(frame, /5h .*82%/);
   assert.match(frame, /7d .*61%/);
   assert.match(frame, /中文项目:main\*/);
+  assert.match(frame, /Gemini 4 Carbon .*51%/);
+  assert.doesNotMatch(frame, /105%/);
   assert.match(frame, /145t\/s/);
   assert.match(frame, /\$1\.24/);
   assert.match(frame, /web-app:feat\/auth/);

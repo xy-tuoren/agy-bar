@@ -14,6 +14,7 @@ export const SAMPLE_PAYLOADS = Object.freeze({
     },
     context_window: {
       context_window_size: 1048576,
+      total_input_tokens: 446693,
       used_percentage: 42.6,
       remaining_percentage: 57.4,
       current_usage: {
@@ -46,6 +47,7 @@ export const SAMPLE_PAYLOADS = Object.freeze({
     },
     context_window: {
       context_window_size: 1048576,
+      total_input_tokens: 801112,
       used_percentage: 76.4,
       remaining_percentage: 23.6,
       current_usage: {
@@ -71,6 +73,7 @@ export const SAMPLE_PAYLOADS = Object.freeze({
     },
     context_window: {
       context_window_size: 1048576,
+      total_input_tokens: 973079,
       used_percentage: 92.8,
       remaining_percentage: 7.2,
       current_usage: {
@@ -96,6 +99,7 @@ export const SAMPLE_PAYLOADS = Object.freeze({
     },
     context_window: {
       context_window_size: 200000,
+      total_input_tokens: 62400,
       used_percentage: 31.2,
       remaining_percentage: 68.8,
       current_usage: {

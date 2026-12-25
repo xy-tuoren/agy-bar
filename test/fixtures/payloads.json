@@ -26,7 +26,7 @@
       "effort": "high"
     },
     "context_window": {
-      "total_input_tokens": 42000,
+      "total_input_tokens": 446693,
       "total_output_tokens": 1800,
       "context_window_size": 1048576,
       "used_percentage": 42.6,
@@ -56,6 +56,7 @@
     },
     "context_window": {
       "context_window_size": 1048576,
+      "total_input_tokens": 968884,
       "used_percentage": 92.4,
       "current_usage": {
         "input_tokens": 80000,

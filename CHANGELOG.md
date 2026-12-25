@@ -2,6 +2,11 @@
 
 All notable changes to **agy-bar** are documented here.
 
+## [1.5.10] - 2026-12-25
+
+### Fixed
+- Calculate context usage from the current input token count and full window size in the status bar and monitor. The status bar shows the used and total tokens, keeps the `⚠ /compact` hint independent of the gauge, and clears the optional token delta after compaction.
+
 ## [1.5.9] - 2026-12-25
 
 ### Fixed

@@ -91,7 +91,7 @@ test('renders workspace dir + git, Vim badge, /compact danger hint, and optional
   });
   const [line1, line2] = out.split('\n');
   assert.match(line1, /\[NORMAL\] · ● esc · ~\/agy-bar \(feat\/v3\*\)/);
-  assert.match(line2, /92\.4% \(1\.0M\) →\/compact/);
+  assert.match(line2, /92\.4% \(969K\/1\.0M\) ⚠ \/compact/);
   assert.match(line2, /~\$0\.42/);
   assert.match(line2, /12m·8t/);
 });
@@ -146,7 +146,7 @@ test('dashboard preset renders 2 lines with git, context bar, cache, and Gemini 
   assert.match(lines[0], /^git:main\*/);
   assert.ok(!lines[0].includes('? for shortcuts'));
   assert.match(lines[0], /Gemini 4 Carbon · high$/);
-  assert.match(lines[1], /CTX .*42\.6% \(1\.0M\)/);
+  assert.match(lines[1], /CTX .*42\.6% \(447K\/1\.0M\)/);
   assert.match(lines[1], /CACHE 88%/);
   assert.match(lines[1], /5h .*85% \(2h30m\)/);
   assert.match(lines[1], /7d .*64% \(3d\)/);
@@ -183,7 +183,7 @@ test('compact and minimal presets render a single line within terminal width', (
   });
   assert.equal(minimal.split('\n').length, 1);
   assert.equal(minimal, stripAnsi(minimal));
-  assert.match(minimal, /CTX 42\.6% \(1\.0M\)/);
+  assert.match(minimal, /CTX 42\.6% \(447K\/1\.0M\)/);
   assert.match(minimal, /5h 85% │ 7d 64%/);
 });
 
@@ -198,6 +198,23 @@ test('working agent state displays esc to cancel and warning/danger ANSI colors 
   assert.match(plain, /8%/);
   // Danger red RGB for slate-dark is 248;113;113
   assert.ok(critical.includes('\x1b[38;2;248;113;113m'));
+});
+
+test('compact warning stays visible at 80 columns and does not change the CTX color or fill', () => {
+  const payload = {
+    ...fixtures.geminiNormal,
+    terminal_width: 80,
+    context_window: { ...fixtures.geminiNormal.context_window, total_input_tokens: 450560, used_percentage: 88 },
+  };
+  const metrics = renderStatusline(payload, {
+    config: { theme: 'slate-dark' }, color: true, telemetry: { cacheRemainingSec: 222 },
+  }).split('\n')[1];
+  assert.match(stripAnsi(metrics), /43\.0% \(451K\/1\.0M\) ⚠ \/compact.*5h .*85%.*7d .*64%/);
+  assert.ok(metrics.includes('\x1b[38;2;52;211;153m▮▮▮\x1b'));
+  assert.ok(visibleWidth(metrics) <= 78);
+  const hidden = renderStatusline(payload, { config: { show: { compactHint: false, capacity: false } }, color: false });
+  assert.match(hidden, /43\.0%/);
+  assert.doesNotMatch(hidden, /compact|1\.0M/);
 });
 
 test('never exceeds terminal_width - 2 across narrow and wide widths', () => {
@@ -228,6 +245,19 @@ test('handles empty or initial payloads without throwing', () => {
   assert.match(emptyOut, /CTX/);
 });
 
+test('CTX distinguishes zero, missing counters and a full window without inventing token counts', () => {
+  const render = (context) => renderStatusline({
+    context_window: { context_window_size: 1_048_576, ...context },
+  }, { color: false, config: { show: { contextBar: false } } }).split('\n')[1];
+  assert.equal(render({ total_input_tokens: 0 }), 'CTX 0.0% (0/1.0M)');
+  assert.equal(render({ used_percentage: 42.6 }), 'CTX 42.6% (1.0M)');
+  assert.equal(render({ used_percentage: 103.4 }), 'CTX -- (1.0M) ⚠ /compact');
+  assert.equal(render({ used_percentage: 103.4, context_window_size: 0 }), 'CTX -- ⚠ /compact');
+  assert.equal(render({ total_input_tokens: 1_001_280 }), 'CTX 95.5% (1.00M/1.05M) ⚠ /compact');
+  assert.equal(render({ total_input_tokens: 1_048_576 }), 'CTX 100.0% (1.0M/1.0M) ⚠ /compact');
+  assert.equal(render({ total_input_tokens: 1_200_000 }), 'CTX 100.0% (1.0M) ⚠ /compact');
+});
+
 test('buildPreviewOutput applies overridden preset cleanly without leaking dashboard toggles', () => {
   const compactPreview = buildPreviewOutput({ scenario: 'normal', preset: 'compact', width: 96, color: false });
   assert.ok(!compactPreview.includes('CACHE'));
@@ -236,7 +266,7 @@ test('buildPreviewOutput applies overridden preset cleanly without leaking dashb
   const minimalPreview = buildPreviewOutput({ scenario: 'normal', preset: 'minimal', width: 80, color: false });
   assert.ok(!minimalPreview.includes('Gemini 4 Neon'));
   assert.ok(!minimalPreview.includes('CACHE'));
-  assert.match(minimalPreview, /CTX 42\.6% \(1\.0M\)/);
+  assert.match(minimalPreview, /CTX 42\.6% \(447K\/1\.0M\)/);
 });
 
 test('renders Gemini 4 Neon, 5-min cache TTL countdown, tok/s speed, context delta, and per-model thresholds', () => {
@@ -257,7 +287,7 @@ test('renders Gemini 4 Neon, 5-min cache TTL countdown, tok/s speed, context del
   });
   const plain = stripAnsi(out);
   assert.match(plain, /Gemini 4 Neon · medium/);
-  assert.match(plain, /42\.6% \+14\.2K \(1\.0M\)/);
+  assert.match(plain, /42\.6% \+14\.2K \(447K\/1\.0M\)/);
   assert.match(plain, /CACHE 88%·25s/);
   assert.match(plain, /TTFT 1\.9s·148t\/s/);
   assert.match(plain, /5h .*85%/);

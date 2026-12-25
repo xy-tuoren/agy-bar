@@ -66,7 +66,7 @@ test('a stalled build workspace cannot hold the statusline or lose a telemetry u
   writeFileSync(head, 'ref: refs/heads/build-branch\n');
   assert.match(tick(), /build-branch/);
   writeFileSync(sessionPath, JSON.stringify({ ...session(), gitCheckedAt: 0 }));
-  payload.context_window = { ...payload.context_window, total_output_tokens: 2400, used_percentage: 71 };
+  payload.context_window = { ...payload.context_window, total_input_tokens: 744489, total_output_tokens: 2400, used_percentage: 71 };
   const duringBuild = tick(blockFileRead(head));
   assert.match(duringBuild, /build-branch/);
   assert.match(duringBuild, /71\.0%/);
