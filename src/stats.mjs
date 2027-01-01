@@ -90,6 +90,26 @@ export function formatLocalDate(ts) {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+// Local-day key memo for stats loops (ledger rows are mostly chronological): avoids new Date +
+// string building for every row in the same day. Non-number / non-finite ts falls back uncached.
+let cachedDayStart = NaN;
+let cachedDayEnd = NaN;
+let cachedDayKey = '';
+
+function localDateKeyFast(ts) {
+  if (typeof ts === 'number' && ts >= cachedDayStart && ts < cachedDayEnd) return cachedDayKey;
+  const key = formatLocalDate(ts);
+  if (typeof ts === 'number' && Number.isFinite(ts)) {
+    const d = new Date(ts);
+    d.setHours(0, 0, 0, 0);
+    cachedDayStart = d.getTime();
+    d.setDate(d.getDate() + 1); // calendar day +1 (DST-safe), not fixed 24h
+    cachedDayEnd = d.getTime();
+    cachedDayKey = key;
+  }
+  return key;
+}
+
 export function readLedger({ baseDir = configDir(homedir()), filePath = null } = {}) {
   const target = filePath || ledgerPath(baseDir);
   if (!existsSync(target)) return [];
@@ -117,7 +137,7 @@ function summarizeOverview(entries, now) {
   const yearStart = new Date(todayDate.getFullYear(), 0, 1).getTime();
 
   const buckets = {
-    all: { tokens: 0, turns: 0, sessions: new Set(), days: new Set() },
+    all: { tokens: 0, turns: 0, sessions: new Set() },
     today: { tokens: 0, turns: 0, sessions: new Set() },
     month: { tokens: 0, turns: 0, sessions: new Set(), days: new Set() },
     year: { tokens: 0, turns: 0, sessions: new Set(), days: new Set() },
@@ -128,13 +148,12 @@ function summarizeOverview(entries, now) {
   for (const e of entries) {
     const tok = (Number(e.input) || 0) + (Number(e.output) || 0) + (Number(e.cacheRead) || 0) + (Number(e.cacheWrite) || 0);
     if (tok <= 0) continue;
-    const dayKey = formatLocalDate(e.ts);
+    const dayKey = localDateKeyFast(e.ts);
     const sess = e.session || 'unknown';
 
     buckets.all.tokens += tok;
     buckets.all.turns += 1;
     buckets.all.sessions.add(sess);
-    buckets.all.days.add(dayKey);
 
     if (e.source === 'desktop') bySource.desktop += tok;
     else bySource.cli += tok;
@@ -196,7 +215,7 @@ function summarizeOverview(entries, now) {
       tokens: buckets.all.tokens,
       turns: buckets.all.turns,
       sessions: buckets.all.sessions.size,
-      activeDays: buckets.all.days.size,
+      activeDays: dailyMap.size,
     },
     today: {
       tokens: buckets.today.tokens,
@@ -340,7 +359,7 @@ export function aggregateStats(entries, { period = '7d', modelFilter = null, now
       m.speedCount += 1;
     }
 
-    const day = formatLocalDate(e.ts);
+    const day = localDateKeyFast(e.ts);
     if (!byDay.has(day)) {
       byDay.set(day, { day, turns: 0, tokens: 0, output: 0, costUsd: 0 });
     }

@@ -149,7 +149,8 @@ export function parseStepUsageMetadata(metadata, { session = 'unknown', source =
     const thinking = typeof u[10] === 'number' && u[10] >= 0 ? u[10] : 0;
     if (input + output + cacheRead === 0) return null;
 
-    const timing = parseStepTimingMetadata(metadata);
+    // Reuse f and u already decoded above instead of decoding metadata and f[9] a second time.
+    const timing = parseStepTimingMetadata(metadata, null, { fields: f, usage: u });
     const ts = timing?.completedAtMs ?? timing?.createdAtMs ?? null;
     if (!ts || ts <= 0) return null;
 

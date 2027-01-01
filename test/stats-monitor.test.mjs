@@ -3,7 +3,7 @@ import test from 'node:test';
 import { stripAnsi } from '../src/ansi.mjs';
 import { renderMonitorFrame } from '../src/monitor.mjs';
 import { estimateCost, formatUsd } from '../src/pricing.mjs';
-import { aggregateStats, formatStatsReport, renderActivityHeatmap } from '../src/stats.mjs';
+import { aggregateStats, formatLocalDate, formatStatsReport, renderActivityHeatmap } from '../src/stats.mjs';
 
 test('estimateCost computes billed API cost, cache savings, and marks unknown models unpriced', () => {
   const opts = { useLocalSources: false };
@@ -243,4 +243,75 @@ test('renderMonitorFrame displays active multi-CLI sessions, CJK alignment, cost
   assert.ok(acctMonitor.includes('Acct'));
   assert.ok(acctMonitor.includes('@ultra1'));
   assert.ok(acctMonitor.includes('@pro2'));
+});
+
+test('aggregateStats day-key cache stays exact across midnight boundaries, unsorted rows, and non-number ts', () => {
+  const dA = new Date(2027, 2, 10, 0, 0, 0, 0).getTime();
+  const dB = new Date(2027, 2, 11, 0, 0, 0, 0).getTime();
+  const now = new Date(2027, 2, 12, 12, 0, 0, 0).getTime();
+  const keyA = formatLocalDate(dA);
+  const keyB = formatLocalDate(dB);
+  assert.notEqual(keyA, keyB);
+
+  // Deliberately shuffled order and non-numeric ts interleaved to force cache miss/poison attempts.
+  const entries = [
+    { ts: dB + 5_000, input: 100, output: 10, session: 's1', model: 'M' },
+    { ts: NaN, input: 50, output: 5, session: 's2', model: 'M' },
+    { ts: dA + 86_399_000, input: 200, output: 20, session: 's1', model: 'M' },
+    { ts: 'not-a-date', input: 30, output: 3, session: 's3', model: 'M' },
+    { ts: dA + 1_000, input: 400, output: 40, session: 's1', model: 'M' },
+    { ts: undefined, input: 10, output: 1, session: 's4', model: 'M' },
+    { ts: dB, input: 600, output: 60, session: 's2', model: 'M' },
+  ];
+  const rep = aggregateStats(entries, { period: 'all', now });
+
+  // Days bucket (all rows with ts >= cutoff, including non-number ts via new Date(ts) behavior)
+  const byDayIndependent = new Map();
+  for (const e of entries.filter((row) => row.ts >= 0)) {
+    const day = formatLocalDate(e.ts);
+    const input = Number(e.input) || 0;
+    const output = Number(e.output) || 0;
+    const cur = byDayIndependent.get(day) || { turns: 0, tokens: 0, output: 0 };
+    cur.turns += 1;
+    cur.tokens += input + output;
+    cur.output += output;
+    byDayIndependent.set(day, cur);
+  }
+  const expectedDaily = new Map();
+  for (const e of entries) {
+    const k = formatLocalDate(e.ts);
+    expectedDaily.set(k, (expectedDaily.get(k) || 0) + (Number(e.input) || 0) + (Number(e.output) || 0));
+  }
+  assert.deepEqual(rep.overview.dailyTokens, Object.fromEntries([...expectedDaily.entries()].sort(([a], [b]) => a.localeCompare(b))));
+  assert.equal(rep.overview.dailyTokens[keyA], 660);
+  assert.equal(rep.overview.dailyTokens[keyB], 770);
+  assert.equal(rep.overview.dailyTokens['NaN-NaN-NaN'], 99);
+  assert.equal(rep.overview.all.activeDays, expectedDaily.size);
+  assert.equal(rep.overview.all.tokens, 660 + 770 + 99);
+
+  for (const d of rep.days) {
+    assert.equal(d.tokens, byDayIndependent.get(d.day).tokens);
+    assert.equal(d.turns, byDayIndependent.get(d.day).turns);
+    assert.equal(d.output, byDayIndependent.get(d.day).output);
+  }
+  assert.equal(rep.days.length, byDayIndependent.size);
+});
+
+test('aggregateStats month and year active-day counts match dailyTokens on month boundaries', () => {
+  const now = new Date(2027, 1, 15, 12, 0, 0, 0).getTime();
+  const janTs = new Date(2027, 0, 31, 12, 0, 0, 0).getTime();
+  const feb1 = new Date(2027, 1, 1, 12, 0, 0, 0).getTime();
+  const feb5 = new Date(2027, 1, 5, 12, 0, 0, 0).getTime();
+  const entries = [
+    { ts: feb5, input: 1000, output: 0, session: 'a', model: 'M' },
+    { ts: janTs, input: 2000, output: 0, session: 'b', model: 'M' },
+    { ts: feb1, input: 3000, output: 0, session: 'c', model: 'M' },
+    { ts: feb1 + 1000, input: 4000, output: 0, session: 'c', model: 'M' },
+  ];
+  const rep = aggregateStats(entries, { period: 'all', now });
+  assert.equal(rep.overview.month.tokens, 8000);
+  assert.equal(rep.overview.month.avgPerActiveDay, Math.round(8000 / 2));
+  assert.equal(rep.overview.all.activeDays, 3);
+  assert.equal(rep.overview.year.activeDays, 3);
+  assert.deepEqual(Object.keys(rep.overview.dailyTokens), [formatLocalDate(janTs), formatLocalDate(feb1), formatLocalDate(feb5)]);
 });

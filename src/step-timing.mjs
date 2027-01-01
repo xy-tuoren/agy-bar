@@ -18,27 +18,52 @@ function loadDatabaseSync() {
   return cachedDatabaseSync;
 }
 
+// Cursor for readPbVarint; module-scoped so decoding does not allocate a closure per message.
+// Synchronous and non-reentrant (readPbVarint never invokes callbacks), so this is race-free.
+let pbVarintEnd = 0;
+
+function readPbVarint(b, offset) {
+  const len = b.length;
+  let value = 0;
+  let mult = 1;
+  // Fast path: first 7 bytes stay below 2^49, where IEEE-754 doubles hold exact integers.
+  for (let n = 0; n < 7; n++) {
+    if (offset >= len) throw new Error('Incomplete protobuf varint');
+    const byte = b[offset++];
+    value += (byte & 127) * mult;
+    if (byte < 128) {
+      pbVarintEnd = offset;
+      return value;
+    }
+    mult *= 128;
+  }
+  // Rare 8-10 byte varints: exact BigInt tail keeps Number(...) rounding identical to baseline.
+  let big = BigInt(value);
+  let shift = 49n;
+  for (let n = 7; n < 10 && offset < len; n++, shift += 7n) {
+    const byte = b[offset++];
+    big |= BigInt(byte & 127) << shift;
+    if (byte < 128) {
+      pbVarintEnd = offset;
+      return Number(big);
+    }
+  }
+  throw new Error('Incomplete protobuf varint');
+}
+
 export function decodePbFields(buf) {
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
   let offset = 0;
   const fields = {};
 
-  const readVarint = () => {
-    let value = 0n;
-    for (let shift = 0n; shift < 70n && offset < b.length; shift += 7n) {
-      const byte = b[offset++];
-      value |= BigInt(byte & 127) << shift;
-      if (byte < 128) return Number(value);
-    }
-    throw new Error('Incomplete protobuf varint');
-  };
-
   while (offset < b.length) {
-    const tag = readVarint();
+    const tag = readPbVarint(b, offset);
+    offset = pbVarintEnd;
     const field = tag >>> 3;
     const wire = tag & 7;
     if (wire === 0) {
-      fields[field] = readVarint();
+      fields[field] = readPbVarint(b, offset);
+      offset = pbVarintEnd;
     } else if (wire === 1) {
       if (offset + 8 > b.length) throw new Error('Incomplete fixed64');
       offset += 8;
@@ -46,7 +71,8 @@ export function decodePbFields(buf) {
       if (offset + 4 > b.length) throw new Error('Incomplete fixed32');
       offset += 4;
     } else if (wire === 2) {
-      const len = readVarint();
+      const len = readPbVarint(b, offset);
+      offset = pbVarintEnd;
       if (len < 0 || offset + len > b.length) throw new Error('Incomplete length-delimited field');
       fields[field] = b.subarray(offset, offset + len);
       offset += len;
@@ -60,9 +86,41 @@ export function decodePbFields(buf) {
 function decodeTimestampMs(buf) {
   if (!Buffer.isBuffer(buf) || buf.length === 0) return null;
   try {
-    const m = decodePbFields(buf);
-    const seconds = typeof m[1] === 'number' && Number.isFinite(m[1]) && m[1] > 0 ? m[1] : null;
-    const nanos = typeof m[2] === 'number' && Number.isFinite(m[2]) && m[2] >= 0 ? m[2] : 0;
+    // Timestamp only has varint fields 1 (seconds) and 2 (nanos). Walk and validate every wire
+    // field like decodePbFields, but skip allocating a field map and Buffer slices per timestamp.
+    let offset = 0;
+    let m1;
+    let m2;
+    while (offset < buf.length) {
+      const tag = readPbVarint(buf, offset);
+      offset = pbVarintEnd;
+      const field = tag >>> 3;
+      const wire = tag & 7;
+      if (wire === 0) {
+        const v = readPbVarint(buf, offset);
+        offset = pbVarintEnd;
+        if (field === 1) m1 = v;
+        else if (field === 2) m2 = v;
+      } else if (wire === 1) {
+        if (offset + 8 > buf.length) throw new Error('Incomplete fixed64');
+        offset += 8;
+      } else if (wire === 5) {
+        if (offset + 4 > buf.length) throw new Error('Incomplete fixed32');
+        offset += 4;
+      } else if (wire === 2) {
+        const len = readPbVarint(buf, offset);
+        offset = pbVarintEnd;
+        if (len < 0 || offset + len > buf.length) throw new Error('Incomplete length-delimited field');
+        // Non-varint assignment overwrites m1/m2 with a non-number in decodePbFields parity.
+        if (field === 1) m1 = undefined;
+        else if (field === 2) m2 = undefined;
+        offset += len;
+      } else {
+        throw new Error(`Unsupported protobuf wire type: ${wire}`);
+      }
+    }
+    const seconds = typeof m1 === 'number' && Number.isFinite(m1) && m1 > 0 ? m1 : null;
+    const nanos = typeof m2 === 'number' && Number.isFinite(m2) && m2 >= 0 ? m2 : 0;
     return seconds !== null ? Math.round(seconds * 1000 + nanos / 1e6) : null;
   } catch {
     return null;
@@ -71,10 +129,10 @@ function decodeTimestampMs(buf) {
 
 // Reads ONLY numeric timing & token-count metadata from a completed PlannerResponse (step_type=15).
 // Never inspects prompt/response payloads.
-export function parseStepTimingMetadata(metadata, idx = null) {
+export function parseStepTimingMetadata(metadata, idx = null, predecoded = null) {
   if (!metadata) return null;
   try {
-    const f = decodePbFields(metadata);
+    const f = predecoded?.fields ?? decodePbFields(metadata);
     const createdAtMs = decodeTimestampMs(f[1]);
     const firstTokenAtMs = decodeTimestampMs(f[6]);
     const finishedGenAtMs = decodeTimestampMs(f[7]);
@@ -100,7 +158,7 @@ export function parseStepTimingMetadata(metadata, idx = null) {
     let visibleOutputTokens = null;
     if (Buffer.isBuffer(f[9])) {
       try {
-        const usage = decodePbFields(f[9]);
+        const usage = predecoded?.usage ?? decodePbFields(f[9]);
         if (typeof usage[3] === 'number' && usage[3] > 0) outputTokens = usage[3];
         if (typeof usage[9] === 'number' && usage[9] > 0) visibleOutputTokens = usage[9];
       } catch {
