@@ -557,3 +557,33 @@ test('scanConversationHistory auto-discovers unknown future model enums from gen
   const ambig = learnModelEnumsFromLocalTelemetry([], { baseDir });
   assert.deepEqual(ambig, {});
 });
+
+test('parseStepUsageMetadata matches shared-decode semantics on extra blobs and malformed usage submessages', () => {
+  const usage = Buffer.concat([pbVarint(1, 1318), pbVarint(2, 5000), pbVarint(3, 800), pbVarint(9, 600)]);
+  const meta = Buffer.concat([
+    pbBytes(2, Buffer.from('unrelated binary \x00\xff blob'.repeat(50))),
+    pbBytes(1, pbTimestamp(1795686158, 500_000_000)),
+    pbBytes(6, pbTimestamp(1795686160, 0)),
+    pbBytes(7, pbTimestamp(1795686165, 0)),
+    pbBytes(8, pbTimestamp(1795686165, 500_000_000)),
+    pbBytes(9, usage),
+    pbVarint(20, 777),
+  ]);
+  const parsed = parseStepUsageMetadata(meta, { session: '1234567890abcdef1234', source: 'desktop' });
+  assert.ok(parsed);
+  assert.equal(parsed.session, '1234567890abcdef'); // sliced to 16 chars
+  assert.equal(parsed.ts, 1795686165000 + 500); // completedAtMs preferred
+  assert.equal(parsed.input, 5000);
+  assert.equal(parsed.output, 800);
+  assert.equal(parsed.model, 'Gemini 3.8 Flash');
+  assert.equal(parsed.source, 'desktop');
+
+  // Malformed f[9] submessage: parseStepUsageMetadata rejects (outer catch -> null),
+  // even though parseStepTimingMetadata alone tolerates usage decode failure and keeps timing.
+  const badUsageMeta = Buffer.concat([
+    pbBytes(1, pbTimestamp(1795686158, 0)),
+    pbBytes(8, pbTimestamp(1795686168, 0)),
+    pbBytes(9, Buffer.from([0x0b])), // wire type 3 -> decodePbFields throws
+  ]);
+  assert.equal(parseStepUsageMetadata(badUsageMeta), null);
+});
